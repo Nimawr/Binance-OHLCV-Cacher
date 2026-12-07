@@ -26,17 +26,22 @@ try:
 except ImportError:
     msvcrt = None  # type: ignore[assignment]
 
-from .cache import (
+from ..core.cache import (
     _get_ohlcv_smart,
     _load_interactive_state,
     _save_interactive_state,
+    cleanup_orphaned_cache,
     fetch_ratio_ohlcv,
+    format_bytes,
+    get_cache_stats,
     read_cached_ohlcv,
     read_cached_ratio_ohlcv,
+    repair_watchlist_gaps,
     sync_watchlist,
 )
-from .config import (
+from ..core.config import (
     APP_VERSION,
+    DEFAULT_CACHE_LIMIT,
     ms_to_local,
     normalize_interval,
     normalize_symbol,
@@ -44,8 +49,11 @@ from .config import (
     parse_ratio_symbol,
     utc_iso_to_local,
 )
-from .formatters import _format_watch_line, format_output
-from .websocket import _BackgroundSyncManager
+from ..services.daemon import get_daemon_status, read_daemon_live_status, start_daemon_background, stop_daemon
+from ..core.formatters import _format_watch_line, format_output
+from ..core.indicators import compute_indicators
+from ..services.server import _LocalApiServerManager
+from ..network.websocket import _BackgroundSyncManager
 
 class _C:
     """ANSI color palette (auto-disabled when stdout is not a TTY)."""
@@ -299,12 +307,12 @@ def _format_duration(seconds: Optional[float]) -> str:
 class _InteractiveShell:
     def __init__(self, args: argparse.Namespace, market_explicit: bool) -> None:
         self.cache_dir = args.cache_dir
-        self.cache_limit = args.cache_limit
         self.timeout = args.timeout
         self.proxy = args.proxy
         self._started_at = time.monotonic()
         self._state_lock = threading.RLock()
         self.state = _load_interactive_state(self.cache_dir, args, market_explicit)
+        self.cache_limit = int(self.state.get("cache_limit", args.cache_limit))
         self._wake_event = threading.Event()
         self._wake_r_fd: Optional[int] = None
         self._wake_w_fd: Optional[int] = None
@@ -319,6 +327,7 @@ class _InteractiveShell:
                 self._wake_r_fd = None
                 self._wake_w_fd = None
         self.bg = _BackgroundSyncManager(self._sync_params, on_ws_event=self._notify_ui_wake)
+        self.api_server = _LocalApiServerManager(self._sync_params, get_bg=lambda: self.bg)
 
     def _notify_ui_wake(self) -> None:
         self._wake_event.set()
@@ -399,7 +408,8 @@ class _InteractiveShell:
                 "market": self.state["market"],
                 "cache_ratio": ratio_enabled,
                 "cache_dir": self.cache_dir,
-                "cache_limit": self.cache_limit,
+                "cache_limit": int(self.state.get("cache_limit", self.cache_limit)),
+                "api_port": int(self.state.get("api_port", 8080)),
                 "timeout": self.timeout,
                 "proxy": self.proxy,
             }
@@ -670,6 +680,8 @@ class _InteractiveShell:
         now_ms = int(time.time() * 1000)
         eol = "\x1b[K" if sys.stdout.isatty() else ""
         market_color = BRIGHT_GREEN if market == "futures" else BRIGHT_CYAN
+        d_live = None if self.bg.running else read_daemon_live_status(self.cache_dir)
+        d_ticks = (d_live or {}).get("live_ticks", {})
 
         for i, sym in enumerate(symbols):
             idx = i + 1
@@ -680,7 +692,11 @@ class _InteractiveShell:
             latest_upd_ms = 0
             for iv in intervals:
                 cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=self.cache_dir)
-                live = self.bg.get_live_tick(market, sym, iv) if self.bg.running else None
+                live = (
+                    self.bg.get_live_tick(market, sym, iv)
+                    if self.bg.running
+                    else d_ticks.get(f"{market}:{sym}:{iv}")
+                )
                 if cached and cached.get("candles"):
                     cached_tfs.append(iv)
                     meta = cached.get("meta", {})
@@ -760,6 +776,31 @@ class _InteractiveShell:
         print(f"  {add_ptr}     {add_lbl}  {DIM}(or press 'a'){RESET}{eol}")
         return symbols
 
+    def _format_indicator_summary(self, candles: Sequence[Dict[str, Any]]) -> str:
+        ind = compute_indicators(candles)
+        parts: List[str] = []
+        rsi = ind.get("rsi14")
+        if rsi is not None:
+            r_col = BRIGHT_RED if rsi >= 70.0 else (BRIGHT_GREEN if rsi <= 30.0 else WHITE)
+            parts.append(f"RSI14:{_C.wrap(f'{rsi:.1f}', r_col)}")
+        else:
+            parts.append(f"RSI14:{DIM}-{RESET}")
+
+        ema20 = ind.get("ema20")
+        ema50 = ind.get("ema50")
+        if ema20 is not None and ema50 is not None:
+            trend_col = BRIGHT_GREEN if ema20 >= ema50 else BRIGHT_RED
+            trend_sym = "▲" if ema20 >= ema50 else "▼"
+            parts.append(f"EMA20/50:{_C.wrap(f'{ema20:g}/{ema50:g} {trend_sym}', trend_col)}")
+        elif ema20 is not None:
+            parts.append(f"EMA20:{WHITE}{ema20:g}{RESET}")
+
+        atr = ind.get("atr14")
+        atr_pct = ind.get("atr_pct")
+        if atr is not None and atr_pct is not None:
+            parts.append(f"ATR14:{WHITE}{atr:g}{RESET}{DIM}({atr_pct:.2f}%){RESET}")
+        return f"  {DIM}•{RESET}  ".join(parts)
+
     def _coin_info_lines(self, sym: str) -> List[str]:
         params = self._sync_params()
         market = params["market"]
@@ -775,12 +816,21 @@ class _InteractiveShell:
         fixed_iv = preferred_iv
         fallback_candle: Optional[Dict[str, Any]] = None
         fallback_iv = "-"
+        ind_candles: List[Dict[str, Any]] = []
+        d_live = None if self.bg.running else read_daemon_live_status(self.cache_dir)
+        d_ticks = (d_live or {}).get("live_ticks", {})
 
         for iv in intervals:
             cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=self.cache_dir)
-            live = self.bg.get_live_tick(market, sym, iv) if self.bg.running else None
+            live = (
+                self.bg.get_live_tick(market, sym, iv)
+                if self.bg.running
+                else d_ticks.get(f"{market}:{sym}:{iv}")
+            )
             if cached and cached.get("candles"):
                 cached_tfs.append(iv)
+                if iv == preferred_iv or not ind_candles:
+                    ind_candles = list(cached["candles"])
                 meta = cached.get("meta", {})
                 upd_ms = int(meta.get("fetched_at_ms") or meta.get("updated_at_ms") or 0)
                 c_last = dict(cached["candles"][-1])
@@ -841,12 +891,14 @@ class _InteractiveShell:
             r_col = BRIGHT_GREEN if len(ratio_tfs) == len(intervals) and ratio_tfs else (YELLOW if ratio_tfs else DIM)
             ratio_part = f"  {DIM}•{RESET}  {DIM}BTC Pair:{RESET} {_C.wrap(f'{len(ratio_tfs)}/{len(intervals)}', r_col)}"
 
+        ind_line = self._format_indicator_summary(ind_candles) if ind_candles else f"{DIM}-{RESET}"
         sec_title = f"{sym} Overview"
         bar = "─" * max(2, 65 - len(sec_title))
         return [
             f"  {BRIGHT_CYAN}{BOLD}┌─ {sec_title} {bar}{RESET}",
             f"    {DIM}Price  :{RESET} {WHITE}{BOLD}{latest_price}{RESET}  {DIM}•{RESET}  {DIM}Updated:{RESET} {upd_str}",
             f"    {DIM}Latest :{RESET} {candle_str}",
+            f"    {DIM}Signal :{RESET} {DIM}({show_iv}){RESET} {ind_line}",
             f"    {DIM}Cached :{RESET} {tf_str} {DIM}TFs{RESET}{ratio_part}",
             f"  {DIM}└{'─' * 68}{RESET}",
         ]
@@ -862,7 +914,11 @@ class _InteractiveShell:
         ]
         return items
 
-    def _render_colored_candles(self, result: Dict[str, Any]) -> None:
+    def _render_colored_candles(
+        self,
+        result: Dict[str, Any],
+        full_candles: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> None:
         meta = result.get("meta", {})
         candles = result.get("candles", [])
         pct = float(meta.get("period_change_pct", 0.0) or 0.0)
@@ -875,6 +931,9 @@ class _InteractiveShell:
             f"Last: {WHITE}{BOLD}{meta.get('latest_close', 'N/A')}{RESET} "
             f"{pct_col}({pct:+.2f}%){RESET}"
         )
+        ind_src = full_candles if full_candles is not None else candles
+        if ind_src:
+            print(f"  {DIM}Signals:{RESET} {self._format_indicator_summary(ind_src)}")
         print(
             f"  {DIM}{'─' * 88}{RESET}\n"
             f"  {BOLD}{'DATETIME (LOCAL)':<21} {'OPEN':>11} {'HIGH':>11} {'LOW':>11} "
@@ -956,7 +1015,12 @@ class _InteractiveShell:
                     no_cache=False,
                     max_age_sec=None,
                 )
-            self._render_colored_candles(res)
+            full_cached = (
+                read_cached_ratio_ohlcv(sym, "BTCUSDT", iv, market=market, cache_dir=self.cache_dir)
+                if mode == "btc"
+                else read_cached_ohlcv(sym, iv, market=market, cache_dir=self.cache_dir)
+            )
+            self._render_colored_candles(res, full_candles=(full_cached or {}).get("candles"))
         except Exception as exc:
             print(f"\n  {RED}[ERROR] {exc}{RESET}")
         _pause()
@@ -1167,14 +1231,19 @@ class _InteractiveShell:
         _pause()
 
     def _bg_status_lines(self) -> List[str]:
-        st = self.bg.status_dict()
+        d_status = get_daemon_status(self.cache_dir)
+        d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
+        if d_status["running"] and d_live and isinstance(d_live.get("ws"), dict):
+            st = d_live["ws"]
+        else:
+            st = self.bg.status_dict()
         params = self._sync_params()
         state_txt = (
             _C.wrap("WS LIVE", BRIGHT_GREEN, BOLD)
-            if (st["running"] and st.get("connected"))
-            else (_C.wrap("CONNECTING", BRIGHT_YELLOW, BOLD) if st["running"] else _C.wrap("STOPPED", YELLOW))
+            if (st.get("running") and st.get("connected"))
+            else (_C.wrap("CONNECTING", BRIGHT_YELLOW, BOLD) if st.get("running") else _C.wrap("STOPPED", YELLOW))
         )
-        sync_full = utc_iso_to_local(st["last_sync_utc"])
+        sync_full = utc_iso_to_local(st.get("last_sync_utc"))
         sync_short = sync_full[11:] if len(sync_full) >= 19 else sync_full
 
         mkt = params["market"]
@@ -1197,14 +1266,31 @@ class _InteractiveShell:
         else:
             rf_txt = _C.wrap(f"{rf_sec:g}s", BRIGHT_CYAN, BOLD)
 
-        cli_uptime = _format_duration(time.monotonic() - self._started_at)
+        if d_status["running"] and d_live and d_live.get("uptime_sec") is not None:
+            cli_uptime = _format_duration(float(d_live["uptime_sec"]))
+        else:
+            cli_uptime = _format_duration(time.monotonic() - self._started_at)
         ws_uptime = _format_duration(st.get("ws_uptime_sec"))
+
+        api_port = int(params.get("api_port", 8080))
+        if d_status["running"] and d_live is not None:
+            api_is_on = bool(d_live.get("api_running", False))
+            shown_port = int(d_live.get("api_port", api_port))
+        else:
+            api_is_on = self.api_server.running
+            shown_port = self.api_server.port if api_is_on else api_port
+
+        if api_is_on:
+            api_txt = _C.wrap(f"ON :{shown_port}", BRIGHT_GREEN, BOLD)
+        else:
+            api_txt = _C.wrap(f"OFF (:{shown_port})", RED)
 
         conn_line = (
             f"    {DIM}Conn  :{RESET} {state_txt} {DIM}({ws_uptime}){RESET} {DIM}•{RESET} "
             f"{DIM}Msgs:{RESET} {BRIGHT_CYAN}{st.get('messages', 0)}{RESET} {DIM}•{RESET} "
             f"{DIM}Flushes:{RESET} {BRIGHT_CYAN}{st['cycles']}{RESET} {DIM}•{RESET} "
-            f"{DIM}Sync:{RESET} {WHITE}{sync_short}{RESET}"
+            f"{DIM}Sync:{RESET} {WHITE}{sync_short}{RESET} {DIM}•{RESET} "
+            f"{DIM}API:{RESET} {api_txt}"
         )
         cfg_line = (
             f"    {DIM}Config:{RESET} {mkt_txt} {DIM}•{RESET} "
@@ -1215,6 +1301,15 @@ class _InteractiveShell:
         )
         if self.proxy:
             cfg_line += f" {DIM}•{RESET} {DIM}Proxy:{RESET} {BRIGHT_CYAN}{self.proxy}{RESET}"
+        d_status = get_daemon_status(self.cache_dir)
+        daemon_mode = bool(self.state.get("daemon_mode", False))
+        if daemon_mode and d_status["running"]:
+            d_pid = d_status["pid"]
+            cfg_line += f" {DIM}•{RESET} {DIM}Daemon:{RESET} {_C.wrap(f'ON (PID {d_pid})', BRIGHT_GREEN, BOLD)}"
+        elif daemon_mode:
+            cfg_line += f" {DIM}•{RESET} {DIM}Daemon:{RESET} {_C.wrap('ON', BRIGHT_GREEN, BOLD)}"
+        else:
+            cfg_line += f" {DIM}•{RESET} {DIM}Daemon:{RESET} {_C.wrap('OFF', DIM)}"
 
         border_w = self._box_inner_width() + 4
         sec_title = "Status"
@@ -1356,21 +1451,88 @@ class _InteractiveShell:
                     self._save()
                 return None
 
-    def _build_settings_items(self) -> List[Tuple[str, str, str]]:
-        bg_running = self.bg.running
-        bg_label = "Disconnect WebSocket" if bg_running else "Connect WebSocket"
-        bg_hint = "Stop WebSocket background stream" if bg_running else "Stream live klines via Binance WebSocket"
+    def _build_settings_root_items(self) -> List[Tuple[str, str, str]]:
+        d_status = get_daemon_status(self.cache_dir)
+        d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
+        ws_on = bool((d_live or {}).get("ws", {}).get("running", False)) if d_status["running"] else self.bg.running
+        params = self._sync_params()
+        ws_txt = _C.wrap("LIVE", BRIGHT_GREEN, BOLD) if ws_on else _C.wrap("OFF", RED)
+
+        api_port = int(self.state.get("api_port", 8080))
+        if d_status["running"]:
+            api_on = bool((d_live or {}).get("api_running", self.state.get("api_enabled", False)))
+            shown_port = int((d_live or {}).get("api_port", api_port))
+        else:
+            api_on = self.api_server.running
+            shown_port = self.api_server.port if api_on else api_port
+        api_txt = _C.wrap(f"ON :{shown_port}", BRIGHT_GREEN, BOLD) if api_on else _C.wrap(f"OFF (:{shown_port})", RED)
+
+        rf_mode, rf_sec = self._ui_refresh_config()
+        rf_txt = "WS" if rf_mode == "ws" else ("Manual" if rf_mode == "manual" else f"{rf_sec:g}s")
+        cur_limit = int(self.state.get("cache_limit", self.cache_limit))
+        lim_txt = "Unlimited" if cur_limit <= 0 else str(cur_limit)
+
+        return [
+            ("connection", f"Connection  ({ws_txt})", f"{params['market']} • {','.join(params['intervals'])} • WebSocket, proxy"),
+            ("local_api", f"Local API   ({api_txt})", "Start/stop local REST API server & configure port"),
+            ("general", "General", f"Refresh ({rf_txt}) • Limit ({lim_txt}) • Cache storage, BTC pair, status"),
+            ("back", "Back", "Return to Main Menu"),
+        ]
+
+    def _build_connection_settings_items(self) -> List[Tuple[str, str, str]]:
+        d_status = get_daemon_status(self.cache_dir)
+        d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
+
+        ws_on = bool((d_live or {}).get("ws", {}).get("running", False)) if d_status["running"] else self.bg.running
+        bg_label = "Disconnect WebSocket" if ws_on else "Connect WebSocket"
+        bg_hint = (
+            "Pause WebSocket stream in background daemon"
+            if d_status["running"] and ws_on
+            else ("Stop WebSocket background stream" if ws_on else "Stream live klines via Binance WebSocket")
+        )
         with self._state_lock:
             auto_start = bool(self.state.get("auto_start_bg", False))
         params = self._sync_params()
         auto_val = _C.wrap("ON", BRIGHT_GREEN, BOLD) if auto_start else _C.wrap("OFF", RED)
-        auto_label = f"Auto-Start on Launch: {auto_val}"
-
         mkt = params["market"]
         mkt_val = _C.wrap(mkt, BRIGHT_GREEN if mkt == "futures" else BRIGHT_CYAN, BOLD)
         tf_val = _C.wrap(",".join(params["intervals"]), YELLOW)
         proxy_val = _C.wrap(self.proxy, BRIGHT_CYAN) if self.proxy else _C.wrap("(none)", DIM)
+        return [
+            ("bg_toggle", bg_label, bg_hint),
+            ("auto_start", f"Auto-Start on Launch: {auto_val}", "Start WebSocket sync automatically when CLI opens"),
+            ("market", f"Market: {mkt_val}", "Switch between futures and spot"),
+            ("intervals", f"Timeframes: {tf_val}", "Edit tracked timeframes"),
+            ("proxy", f"HTTP Proxy: {proxy_val}", "Set or clear HTTP/HTTPS proxy"),
+            ("back", "Back", "Return to Settings"),
+        ]
 
+    def _build_local_api_settings_items(self) -> List[Tuple[str, str, str]]:
+        d_status = get_daemon_status(self.cache_dir)
+        d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
+        with self._state_lock:
+            api_port = int(self.state.get("api_port", 8080))
+        if d_status["running"]:
+            api_running = bool((d_live or {}).get("api_running", self.state.get("api_enabled", False)))
+            shown_port = int((d_live or {}).get("api_port", api_port))
+        else:
+            api_running = self.api_server.running
+            shown_port = self.api_server.port if api_running else api_port
+        api_state_val = _C.wrap("ON", BRIGHT_GREEN, BOLD) if api_running else _C.wrap("OFF", RED)
+        api_hint = (
+            f"Listening on http://127.0.0.1:{shown_port} (Enter to stop)"
+            if api_running
+            else f"Start local REST API on 127.0.0.1:{api_port}"
+        )
+        return [
+            ("api_toggle", f"REST API Server: {api_state_val}", api_hint),
+            ("api_port", f"REST API Port: {_C.wrap(str(api_port), BRIGHT_CYAN, BOLD)}", "Change local REST API port (1-65535)"),
+            ("back", "Back", "Return to Settings"),
+        ]
+
+    def _build_general_settings_items(self) -> List[Tuple[str, str, str]]:
+        params = self._sync_params()
+        mkt = params["market"]
         rf_mode, rf_sec = self._ui_refresh_config()
         if rf_mode == "ws":
             rf_val = _C.wrap("Live (WS Message)", BRIGHT_GREEN, BOLD)
@@ -1390,34 +1552,182 @@ class _InteractiveShell:
 
         with self._state_lock:
             show_status = bool(self.state.get("show_home_status", True))
+            cur_limit = int(self.state.get("cache_limit", self.cache_limit))
         status_val = _C.wrap("ON", BRIGHT_GREEN, BOLD) if show_status else _C.wrap("OFF", RED)
+        limit_text = "Unlimited" if cur_limit <= 0 else str(cur_limit)
+        limit_val = _C.wrap(limit_text, BRIGHT_CYAN, BOLD)
+
+        stats = get_cache_stats(self.cache_dir, market=mkt, watchlist_symbols=params["symbols"])
+        storage_val = _C.wrap(f"{stats['total_files']} files ({format_bytes(stats['total_bytes'])})", BRIGHT_CYAN)
+        orphans = stats["orphaned_symbols"]
+        storage_hint = (
+            f"{len(orphans)} orphaned coin(s) ({format_bytes(stats['orphaned_bytes'])}) — manage or repair gaps"
+            if orphans
+            else "View disk usage, clean removed coins, or repair cache gaps"
+        )
         return [
-            ("bg_toggle", bg_label, bg_hint),
-            ("auto_start", auto_label, "Start WebSocket sync automatically when CLI opens"),
-            ("market", f"Market: {mkt_val}", "Switch between futures and spot"),
-            ("intervals", f"Timeframes: {tf_val}", "Edit tracked timeframes"),
-            ("proxy", f"HTTP Proxy: {proxy_val}", "Set or clear HTTP/HTTPS proxy"),
             ("ui_refresh", f"Screen Refresh: {rf_val}", "Live on WS message, timer interval, or manual"),
+            ("cache_limit", f"Candle Limit: {limit_val}", "Max candles cached per timeframe (300 / 500 / 1000 / Unlimited)"),
+            ("cache_storage", f"Cache Storage: {storage_val}", storage_hint),
             ("ratio", ratio_label, ratio_hint),
             ("show_status", f"Show Status: {status_val}", "Show compact Status box across screens"),
-            ("back", "Back", "Return to Main Menu"),
+            ("back", "Back", "Return to Settings"),
         ]
 
-    def _submenu_settings(self) -> Optional[str]:
+    def _submenu_cache_limit(self) -> Optional[str]:
+        with self._state_lock:
+            cur = int(self.state.get("cache_limit", self.cache_limit))
+
+        def _mark(val: int, text: str) -> str:
+            return f"{text} {_C.wrap('✓', BRIGHT_GREEN, BOLD)}" if cur == val else text
+
+        choice = self._select_menu(
+            "Home  ›  Settings  ›  Candle Limit",
+            [
+                ("300", _mark(300, "300 candles (default)"), "Balanced speed and disk usage"),
+                ("500", _mark(500, "500 candles"), "Extended short-term history"),
+                ("1000", _mark(1000, "1000 candles"), "Deep history for indicators"),
+                ("0", _mark(0, "Unlimited"), "Keep all streamed/synced candles (seeds 300 initially)"),
+                ("custom", "Custom...", "Enter a custom positive integer (or 0 for Unlimited)"),
+                ("back", "Back", ""),
+            ],
+            allow_back=True,
+        )
+        if choice == "__EXIT__":
+            return "__EXIT__"
+        if choice is None or choice == "back":
+            return None
+
+        new_limit: Optional[int] = None
+        if choice in ("300", "500", "1000", "0"):
+            new_limit = int(choice)
+        elif choice == "custom":
+            _clear_screen()
+            self._render_status_header("Home  ›  Settings  ›  Candle Limit  ›  Custom")
+            print(f"\n  {DIM}Current: {'Unlimited' if cur <= 0 else cur}{RESET}")
+            try:
+                raw = input(f"  {BRIGHT_CYAN}Max candles per timeframe (0 = Unlimited):{RESET} ").strip()
+                if raw:
+                    val = int(raw)
+                    if val < 0:
+                        raise ValueError("Limit must be 0 or a positive integer.")
+                    new_limit = val
+            except Exception as exc:
+                print(f"  {RED}[ERROR] {exc}{RESET}")
+                _pause()
+                return None
+
+        if new_limit is not None:
+            with self._state_lock:
+                self.cache_limit = new_limit
+                self.state["cache_limit"] = new_limit
+                self._save()
+        return None
+
+    def _submenu_cache_storage(self) -> Optional[str]:
+        while True:
+            params = self._sync_params()
+            market = params["market"]
+            symbols = params["symbols"]
+            intervals = params["intervals"]
+            stats = get_cache_stats(self.cache_dir, market=market, watchlist_symbols=symbols)
+            orphans = stats["orphaned_symbols"]
+            orphan_hint = (
+                f"Remove {len(orphans)} removed coin(s): {', '.join(orphans[:5])}"
+                + ("..." if len(orphans) > 5 else "")
+                if orphans
+                else "No orphaned coins in current market"
+            )
+            info_lines = [
+                f"  {BRIGHT_CYAN}{BOLD}┌─ Cache Storage ({self.cache_dir}) {'─' * 36}{RESET}",
+                f"    {DIM}Total  :{RESET} {WHITE}{stats['total_files']} files{RESET}  {DIM}•{RESET}  {BRIGHT_CYAN}{format_bytes(stats['total_bytes'])}{RESET}",
+                f"    {DIM}{market.capitalize():<7}:{RESET} {WHITE}{stats['market_files']} files{RESET}  {DIM}•{RESET}  {BRIGHT_CYAN}{format_bytes(stats['market_bytes'])}{RESET}",
+                f"    {DIM}Orphans:{RESET} {YELLOW if orphans else DIM}{len(orphans)} symbol(s) ({format_bytes(stats['orphaned_bytes'])}){RESET}",
+                f"  {DIM}└{'─' * 68}{RESET}",
+            ]
+            choice = self._select_menu(
+                "Home  ›  Settings  ›  Cache Storage",
+                [
+                    ("clean_orphans", f"Clean Orphaned Cache ({len(orphans)})", orphan_hint),
+                    ("repair_gaps", "Check & Repair Cache Gaps", "Scan cached candles for missing intervals and backfill via REST"),
+                    ("back", "Back", ""),
+                ],
+                allow_back=True,
+                info_builder=lambda: info_lines,
+            )
+            if choice == "__EXIT__":
+                return "__EXIT__"
+            if choice is None or choice == "back":
+                return None
+            if choice == "clean_orphans":
+                _clear_screen()
+                self._render_status_header("Home  ›  Settings  ›  Clean Orphaned Cache")
+                if not orphans:
+                    print(f"\n  {GREEN}No orphaned cache directories found for {market}.{RESET}")
+                    _pause()
+                    continue
+                print(f"\n  {YELLOW}Orphaned symbols in {market}:{RESET} {', '.join(orphans)}")
+                print(f"  {DIM}Files: {stats['orphaned_files']}  •  Size: {format_bytes(stats['orphaned_bytes'])}{RESET}")
+                try:
+                    confirm = input(f"\n  {BRIGHT_CYAN}Delete these cached files? (y/N):{RESET} ").strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    confirm = "n"
+                if confirm in ("y", "yes"):
+                    res = cleanup_orphaned_cache(self.cache_dir, market=market, keep_symbols=symbols)
+                    print(
+                        f"\n  {GREEN}Cleaned {res['removed_symbols']} symbol(s), "
+                        f"{res['removed_files']} file(s), freed {format_bytes(res['freed_bytes'])}.{RESET}"
+                    )
+                    _pause()
+            elif choice == "repair_gaps":
+                _clear_screen()
+                self._render_status_header("Home  ›  Settings  ›  Check & Repair Gaps")
+                if not symbols:
+                    print(f"\n  {YELLOW}Watchlist is empty.{RESET}")
+                    _pause()
+                    continue
+                print(f"\n  {DIM}Scanning {len(symbols)} symbol(s) across {len(intervals)} timeframe(s)...{RESET}")
+                res = repair_watchlist_gaps(
+                    symbols=symbols,
+                    intervals=intervals,
+                    market=market,
+                    cache_dir=self.cache_dir,
+                    cache_limit=params["cache_limit"],
+                    timeout=self.timeout,
+                    proxy=self.proxy,
+                )
+                print(f"  {DIM}Scanned files :{RESET} {res['scanned_files']}")
+                print(f"  {DIM}Gaps detected :{RESET} {res['gaps_found']}")
+                print(f"  {DIM}Files repaired:{RESET} {res['repaired_files']}")
+                print(f"  {DIM}Candles healed:{RESET} {BRIGHT_GREEN}{res['healed_candles']}{RESET}")
+                _pause()
+
+    def _ensure_daemon_running(self) -> bool:
+        """Start the single background daemon if it is not already running."""
+        d_status = get_daemon_status(self.cache_dir)
+        if d_status["running"]:
+            return True
+        params = self._sync_params()
+        ns = argparse.Namespace(
+            market=params["market"],
+            intervals=",".join(params["intervals"]),
+            cache_dir=self.cache_dir,
+            cache_limit=params["cache_limit"],
+            proxy=self.proxy,
+            timeout=self.timeout,
+        )
+        return start_daemon_background(ns, market_explicit=True) == 0
+
+    def _submenu_settings_connection(self) -> Optional[str]:
         last = 0
         while True:
-            items = self._build_settings_items()
+            items = self._build_connection_settings_items()
             choice = self._select_menu(
-                "Home  ›  Settings",
-                self._build_settings_items,
+                "Home  ›  Settings  ›  Connection",
+                self._build_connection_settings_items,
                 allow_back=True,
                 initial_index=last,
                 use_ui_refresh=True,
-                section_headers={
-                    "bg_toggle": "Connection Settings",
-                    "ui_refresh": "General Settings",
-                },
-                section_end_keys=("proxy", "show_status"),
             )
             if choice == "__EXIT__":
                 return "__EXIT__"
@@ -1426,17 +1736,21 @@ class _InteractiveShell:
             last = next((i for i, it in enumerate(items) if it[0] == choice), 0)
 
             if choice == "bg_toggle":
-                if self.bg.running:
-                    self.bg.stop()
-                else:
-                    self.bg.start()
+                d_status = get_daemon_status(self.cache_dir)
+                d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
+                cur_ws = bool((d_live or {}).get("ws", {}).get("running", False)) if d_status["running"] else False
+                with self._state_lock:
+                    self.state["ws_enabled"] = not cur_ws
+                    self._save()
+                if not cur_ws and not d_status["running"]:
+                    self._ensure_daemon_running()
             elif choice == "auto_start":
                 with self._state_lock:
                     self.state["auto_start_bg"] = not bool(self.state.get("auto_start_bg", False))
                     self._save()
             elif choice == "market":
                 m_choice = self._select_menu(
-                    "Home  ›  Settings  ›  Select Market",
+                    "Home  ›  Settings  ›  Connection  ›  Select Market",
                     [
                         ("futures", "futures", "Binance USDT-M Perpetual Futures"),
                         ("spot", "spot", "Binance Spot Market"),
@@ -1453,7 +1767,7 @@ class _InteractiveShell:
             elif choice == "intervals":
                 params = self._sync_params()
                 _clear_screen()
-                self._render_status_header("Home  ›  Settings  ›  Timeframes")
+                self._render_status_header("Home  ›  Settings  ›  Connection  ›  Timeframes")
                 print(f"\n  {DIM}Current: {','.join(params['intervals'])}{RESET}")
                 try:
                     raw = input(f"  {BRIGHT_CYAN}New timeframes (comma-separated, e.g. 4h,1h,15m,5m,1m):{RESET} ").strip()
@@ -1469,7 +1783,7 @@ class _InteractiveShell:
                     _pause()
             elif choice == "proxy":
                 _clear_screen()
-                self._render_status_header("Home  ›  Settings  ›  HTTP Proxy")
+                self._render_status_header("Home  ›  Settings  ›  Connection  ›  HTTP Proxy")
                 print(f"\n  {DIM}Current: {self.proxy or '(none)'}{RESET}")
                 print(f"  {DIM}Enter URL (e.g. http://127.0.0.1:7890) or 'off' to clear.{RESET}\n")
                 try:
@@ -1484,15 +1798,101 @@ class _InteractiveShell:
                         _pause()
                 except (KeyboardInterrupt, EOFError):
                     pass
-            elif choice == "ui_refresh":
+
+    def _submenu_settings_local_api(self) -> Optional[str]:
+        last = 0
+        while True:
+            items = self._build_local_api_settings_items()
+            choice = self._select_menu(
+                "Home  ›  Settings  ›  Local API",
+                self._build_local_api_settings_items,
+                allow_back=True,
+                initial_index=last,
+                use_ui_refresh=True,
+            )
+            if choice == "__EXIT__":
+                return "__EXIT__"
+            if choice is None or choice == "back":
+                return None
+            last = next((i for i, it in enumerate(items) if it[0] == choice), 0)
+
+            if choice == "api_toggle":
+                d_status = get_daemon_status(self.cache_dir)
+                d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
+                cur_api = bool((d_live or {}).get("api_running", False)) if d_status["running"] else bool(self.state.get("api_enabled", False))
+                with self._state_lock:
+                    new_en = not cur_api
+                    self.state["api_enabled"] = new_en
+                    if not d_status["running"] and new_en:
+                        self.state["ws_enabled"] = bool(self.state.get("auto_start_bg", False))
+                    self._save()
+                if new_en and not d_status["running"]:
+                    self._ensure_daemon_running()
+            elif choice == "api_port":
+                with self._state_lock:
+                    cur_port = int(self.state.get("api_port", 8080))
+                _clear_screen()
+                self._render_status_header("Home  ›  Settings  ›  Local API  ›  Port")
+                print(f"\n  {DIM}Current port: {cur_port}{RESET}")
+                try:
+                    raw = input(f"  {BRIGHT_CYAN}New port (1-65535):{RESET} ").strip()
+                    if raw:
+                        new_port = int(raw)
+                        if not (1 <= new_port <= 65535):
+                            raise ValueError("Port must be between 1 and 65535.")
+                        with self._state_lock:
+                            self.state["api_port"] = new_port
+                            self._save()
+                        d_status = get_daemon_status(self.cache_dir)
+                        if d_status["running"]:
+                            print(f"  {GREEN}REST API port saved ({new_port}); background service will apply it.{RESET}")
+                        elif self.api_server.running:
+                            ok = self.api_server.restart(new_port)
+                            if not ok:
+                                print(f"  {RED}[WARN] Saved port {new_port}, but restart failed: {self.api_server.last_error}{RESET}")
+                            else:
+                                print(f"  {GREEN}REST API restarted on 127.0.0.1:{new_port}{RESET}")
+                        else:
+                            print(f"  {GREEN}REST API port set to {new_port}.{RESET}")
+                        _pause()
+                except Exception as exc:
+                    print(f"  {RED}[ERROR] {exc}{RESET}")
+                    _pause()
+
+    def _submenu_settings_general(self) -> Optional[str]:
+        last = 0
+        while True:
+            items = self._build_general_settings_items()
+            choice = self._select_menu(
+                "Home  ›  Settings  ›  General",
+                self._build_general_settings_items,
+                allow_back=True,
+                initial_index=last,
+                use_ui_refresh=True,
+            )
+            if choice == "__EXIT__":
+                return "__EXIT__"
+            if choice is None or choice == "back":
+                return None
+            last = next((i for i, it in enumerate(items) if it[0] == choice), 0)
+
+            if choice == "ui_refresh":
                 res = self._submenu_ui_refresh()
+                if res == "__EXIT__":
+                    return "__EXIT__"
+            elif choice == "cache_limit":
+                res = self._submenu_cache_limit()
+                if res == "__EXIT__":
+                    return "__EXIT__"
+            elif choice == "cache_storage":
+                res = self._submenu_cache_storage()
                 if res == "__EXIT__":
                     return "__EXIT__"
             elif choice == "ratio":
                 params = self._sync_params()
                 if "BTCUSDT" not in params["symbols"]:
                     _clear_screen()
-                    self._render_status_header("Home  ›  Settings  ›  Cache BTC Pair")
+                    self._render_status_header("Home  ›  Settings  ›  General  ›  Cache BTC Pair")
                     print(f"\n  {YELLOW}BTCUSDT is not in your watchlist.{RESET}")
                     print(f"  {DIM}Cache BTC Pair stays OFF until BTCUSDT is added to the watchlist.{RESET}")
                     _pause()
@@ -1505,24 +1905,79 @@ class _InteractiveShell:
                     self.state["show_home_status"] = not bool(self.state.get("show_home_status", True))
                     self._save()
 
+    def _submenu_settings(self) -> Optional[str]:
+        last = 0
+        while True:
+            items = self._build_settings_root_items()
+            choice = self._select_menu(
+                "Home  ›  Settings",
+                self._build_settings_root_items,
+                allow_back=True,
+                initial_index=last,
+                use_ui_refresh=True,
+            )
+            if choice == "__EXIT__":
+                return "__EXIT__"
+            if choice is None or choice == "back":
+                return None
+            last = next((i for i, it in enumerate(items) if it[0] == choice), 0)
+
+            res: Optional[str] = None
+            if choice == "connection":
+                res = self._submenu_settings_connection()
+            elif choice == "local_api":
+                res = self._submenu_settings_local_api()
+            elif choice == "general":
+                res = self._submenu_settings_general()
+            if res == "__EXIT__":
+                return "__EXIT__"
+
     def run(self) -> int:
         _set_terminal_title(APP_TITLE)
         signal.signal(signal.SIGINT, signal.default_int_handler)
-        if self.state.get("auto_start_bg", False) and self.state.get("symbols"):
-            self.bg.start()
+
+        # Attach to existing background service if running; otherwise start it if auto-start or API is enabled.
+        d_status = get_daemon_status(self.cache_dir)
+        if not d_status["running"]:
+            want_ws = bool(self.state.get("auto_start_bg", False)) and bool(self.state.get("symbols"))
+            want_api = bool(self.state.get("api_enabled", False))
+            if want_ws or want_api:
+                with self._state_lock:
+                    self.state["ws_enabled"] = want_ws
+                    self._save()
+                self._ensure_daemon_running()
+
+        def _build_main_items() -> List[Tuple[str, str, str]]:
+            ds = get_daemon_status(self.cache_dir)
+            d_live = read_daemon_live_status(self.cache_dir) if ds["running"] else None
+            ws_on = bool((d_live or {}).get("ws", {}).get("running", False)) if ds["running"] else False
+            bg_hint = "WS Running" if ws_on else "Stopped"
+
+            daemon_on = bool(self.state.get("daemon_mode", False))
+            daemon_val = _C.wrap("ON", BRIGHT_GREEN, BOLD) if daemon_on else _C.wrap("OFF", RED)
+            daemon_hint = (
+                "Keep running in background after Exit (Enter to turn OFF)"
+                if daemon_on
+                else "Stop connections on Exit (Enter to turn ON)"
+            )
+            exit_hint = "Close window (keep Daemon running)" if daemon_on else "Stop connections and quit"
+
+            return [
+                ("watchlist", "Watchlist", "View coins, prices, cached TFs & BTC pair status"),
+                ("settings", "Settings", f"Connection ({bg_hint}), REST API, timeframes, cache"),
+                ("daemon_toggle", f"Daemon: {daemon_val}", daemon_hint),
+                ("exit", "Exit", exit_hint),
+            ]
+
         last = 0
         while True:
-            bg_hint = "WS Running" if self.bg.running else "Stopped"
-            items = [
-                ("watchlist", "Watchlist", "View coins, prices, cached TFs & BTC pair status"),
-                ("settings", "Settings", f"Connection ({bg_hint}), market, timeframes, refresh, BTC pair"),
-                ("exit", "Exit", "Stop background sync and quit"),
-            ]
+            items = _build_main_items()
             choice = self._select_menu(
                 APP_HEADER_TITLE,
-                items,
+                _build_main_items,
                 allow_back=False,
                 initial_index=last,
+                use_ui_refresh=True,
             )
             if choice in (None, "__EXIT__", "exit"):
                 break
@@ -1533,13 +1988,32 @@ class _InteractiveShell:
                 self._view_watchlist()
             elif choice == "settings":
                 res = self._submenu_settings()
+            elif choice == "daemon_toggle":
+                with self._state_lock:
+                    new_mode = not bool(self.state.get("daemon_mode", False))
+                    self.state["daemon_mode"] = new_mode
+                    self._save()
+                if new_mode and not get_daemon_status(self.cache_dir)["running"]:
+                    params = self._sync_params()
+                    if params["symbols"] or self.state.get("api_enabled", False):
+                        with self._state_lock:
+                            self.state["ws_enabled"] = bool(params["symbols"])
+                            self._save()
+                        self._ensure_daemon_running()
             if res == "__EXIT__":
                 break
 
+        keep_daemon = bool(self.state.get("daemon_mode", False))
+        if not keep_daemon and get_daemon_status(self.cache_dir)["running"]:
+            stop_daemon(self.cache_dir)
+        self.api_server.stop()
         self.bg.stop()
         self._close_wake_pipe()
         _clear_screen()
-        print(f"{BRIGHT_CYAN}Bye!{RESET}")
+        if keep_daemon and get_daemon_status(self.cache_dir)["running"]:
+            print(f"{BRIGHT_GREEN}Daemon is running in background. Bye!{RESET}")
+        else:
+            print(f"{BRIGHT_CYAN}Bye!{RESET}")
         return 0
 
 

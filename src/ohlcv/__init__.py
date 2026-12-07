@@ -1,7 +1,7 @@
 """Modular Binance OHLCV Interactive CLI & WebSocket Cache Sync package."""
 
-from .cli import main
-from .config import APP_VERSION
+from .core.config import APP_VERSION
+from .ui.cli import main
 
 __version__ = APP_VERSION
 __all__ = ["__version__", "main"]

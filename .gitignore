@@ -15,6 +15,7 @@ dist/
 
 # Local runtime cache & saved state
 data/
+tests/
 
 # OS & editor artifacts
 .DS_Store

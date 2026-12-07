@@ -6,12 +6,13 @@ import argparse
 import concurrent.futures
 import json
 import os
+import shutil
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .rest import _build_meta, _compute_ratio_result, fetch_ohlcv
+from ..network.rest import _build_meta, _compute_ratio_result, fetch_ohlcv
 from .config import (
     DEFAULT_CACHE_DIR,
     DEFAULT_CACHE_LIMIT,
@@ -115,6 +116,76 @@ def sync_ratio_to_cache(
     return out_path
 
 
+def detect_candle_gaps(
+    candles: Sequence[Dict[str, Any]],
+    interval: str,
+) -> List[Tuple[int, int, int]]:
+    """
+    Detect missing candle intervals in a sorted list of candles.
+    Returns a list of (gap_start_ms, gap_end_ms, missing_count).
+    Skips strict gap checks for variable-length '1M' monthly candles unless > 35 days.
+    """
+    if len(candles) < 2:
+        return []
+    norm_iv = normalize_interval(interval)
+    step_ms = _interval_to_ms(norm_iv)
+    tolerance_ms = int(step_ms * 1.2) if norm_iv == "1M" else step_ms
+
+    gaps: List[Tuple[int, int, int]] = []
+    for idx in range(1, len(candles)):
+        prev_ts = int(candles[idx - 1]["timestamp"])
+        curr_ts = int(candles[idx]["timestamp"])
+        diff = curr_ts - prev_ts
+        if diff > tolerance_ms:
+            missing = max(1, (diff // step_ms) - 1)
+            gap_start = prev_ts + step_ms
+            gap_end = curr_ts - step_ms
+            if gap_start <= gap_end:
+                gaps.append((gap_start, gap_end, missing))
+    return gaps
+
+
+def _backfill_gaps_for_candles(
+    merged_by_ts: Dict[int, Dict[str, Any]],
+    symbol: str,
+    interval: str,
+    market: str,
+    timeout: int = 15,
+    proxy: Optional[str] = None,
+) -> int:
+    """Fetch missing candles for any detected gaps and merge them into merged_by_ts."""
+    if len(merged_by_ts) < 2:
+        return 0
+    ordered = [merged_by_ts[ts] for ts in sorted(merged_by_ts.keys())]
+    gaps = detect_candle_gaps(ordered, interval)
+    if not gaps:
+        return 0
+
+    step_ms = _interval_to_ms(interval)
+    healed = 0
+    for gap_start, gap_end, missing_count in gaps:
+        req_limit = max(missing_count + 2, 10)
+        try:
+            gap_res = fetch_ohlcv(
+                symbol=symbol,
+                interval=interval,
+                limit=req_limit,
+                market=market,
+                start_time=str(gap_start),
+                end_time=str(gap_end + step_ms),
+                timeout=timeout,
+                proxy=proxy,
+            )
+            for c in gap_res.get("candles", []):
+                ts = int(c["timestamp"])
+                if ts not in merged_by_ts:
+                    healed += 1
+                merged_by_ts[ts] = c
+        except Exception:
+            continue
+    return healed
+
+
 def sync_ohlcv_to_cache(
     symbol: str,
     interval: str = "1h",
@@ -126,7 +197,9 @@ def sync_ohlcv_to_cache(
     proxy: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], str]:
     """
-    Incrementally sync (symbol, interval, market) to local JSON cache.
+    Incrementally sync (symbol, interval, market) to local JSON cache,
+    including automatic gap detection and REST backfill.
+    `cache_limit <= 0` means unlimited retention (initial seed uses DEFAULT_CACHE_LIMIT).
     Returns (full_cached_result, status) where status is 'fresh_cache', 'seeded', or 'updated(+N)'.
     """
     norm_symbol = normalize_symbol(symbol)
@@ -136,19 +209,21 @@ def sync_ohlcv_to_cache(
 
     existing = read_cached_ohlcv(norm_symbol, norm_interval, market=market_key, cache_dir=cache_dir)
     now_ms = int(time.time() * 1000)
+    seed_limit = cache_limit if cache_limit > 0 else DEFAULT_CACHE_LIMIT
+    min_fresh_len = min(cache_limit, 50) if cache_limit > 0 else 50
 
     if existing and existing["candles"]:
         fetched_ms = existing["meta"].get("fetched_at_ms", 0)
-        if max_age_sec is not None and len(existing["candles"]) >= min(cache_limit, 50):
-            if (now_ms - fetched_ms) <= max_age_sec * 1000:
+        if max_age_sec is not None and len(existing["candles"]) >= min_fresh_len:
+            if (now_ms - fetched_ms) <= max_age_sec * 1000 and not detect_candle_gaps(existing["candles"], norm_interval):
                 return existing, "fresh_cache"
 
-    # Full seed if missing or fewer candles than requested cache_limit
-    if not existing or len(existing["candles"]) < cache_limit:
+    # Full seed if missing or fewer candles than requested cache_limit (when bounded)
+    if not existing or not existing["candles"] or (cache_limit > 0 and len(existing["candles"]) < cache_limit):
         result = fetch_ohlcv(
             symbol=norm_symbol,
             interval=norm_interval,
-            limit=cache_limit,
+            limit=seed_limit,
             market=market_key,
             timeout=timeout,
             proxy=proxy,
@@ -170,19 +245,14 @@ def sync_ohlcv_to_cache(
     )
 
     delta_candles = delta["candles"]
-    if not delta_candles:
-        # Still refresh fetched_at_ms so max_age_sec knows we checked
-        existing["meta"]["fetched_at_utc"] = ms_to_iso(now_ms)
-        existing["meta"]["fetched_at_ms"] = now_ms
-        _atomic_write_json(path, existing)
-        return existing, "updated(+0)"
+    merged_by_ts: Dict[int, Dict[str, Any]] = {int(c["timestamp"]): c for c in existing_candles}
 
-    # If the gap was huge and capped at 1000/1500, fall back to clean rolling seed
+    # If the gap at the tail was huge and capped at 1000/1500, fall back to clean rolling seed
     if len(delta_candles) >= (1500 if market_key == "futures" else 1000):
         result = fetch_ohlcv(
             symbol=norm_symbol,
             interval=norm_interval,
-            limit=cache_limit,
+            limit=seed_limit,
             market=market_key,
             timeout=timeout,
             proxy=proxy,
@@ -190,7 +260,6 @@ def sync_ohlcv_to_cache(
         _atomic_write_json(path, result)
         return result, f"reseeded({len(result['candles'])})"
 
-    merged_by_ts: Dict[int, Dict[str, Any]] = {int(c["timestamp"]): c for c in existing_candles}
     new_count = 0
     for c in delta_candles:
         ts = int(c["timestamp"])
@@ -198,9 +267,25 @@ def sync_ohlcv_to_cache(
             new_count += 1
         merged_by_ts[ts] = c
 
+    healed_count = _backfill_gaps_for_candles(
+        merged_by_ts,
+        symbol=norm_symbol,
+        interval=norm_interval,
+        market=market_key,
+        timeout=timeout,
+        proxy=proxy,
+    )
+
+    if not delta_candles and healed_count == 0:
+        # Still refresh fetched_at_ms so max_age_sec knows we checked
+        existing["meta"]["fetched_at_utc"] = ms_to_iso(now_ms)
+        existing["meta"]["fetched_at_ms"] = now_ms
+        _atomic_write_json(path, existing)
+        return existing, "updated(+0)"
+
     # Any candle strictly older than the latest candle is guaranteed closed
     sorted_ts = sorted(merged_by_ts.keys())
-    if len(sorted_ts) > cache_limit:
+    if cache_limit > 0 and len(sorted_ts) > cache_limit:
         sorted_ts = sorted_ts[-cache_limit:]
     merged_candles = [merged_by_ts[ts] for ts in sorted_ts]
     for c in merged_candles[:-1]:
@@ -210,7 +295,8 @@ def sync_ohlcv_to_cache(
     meta = _build_meta(merged_candles, market_key, used_endpoint, norm_symbol, norm_interval, now_ms)
     updated_result = {"meta": meta, "candles": merged_candles}
     _atomic_write_json(path, updated_result)
-    return updated_result, f"updated(+{new_count})"
+    status = f"updated(+{new_count}, healed +{healed_count})" if healed_count > 0 else f"updated(+{new_count})"
+    return updated_result, status
 
 
 def sync_watchlist(
@@ -388,7 +474,7 @@ def _get_ohlcv_smart(
             proxy=proxy,
         )
 
-    effective_cache_limit = max(cache_limit, limit)
+    effective_cache_limit = 0 if cache_limit <= 0 else max(cache_limit, limit)
     full_res, _ = sync_ohlcv_to_cache(
         symbol=symbol,
         interval=interval,
@@ -560,6 +646,19 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
                 except (TypeError, ValueError):
                     refresh_sec = 1.0
                 refresh_sec = max(0.1, min(3600.0, refresh_sec))
+                try:
+                    raw_limit = data.get("cache_limit", getattr(args, "cache_limit", DEFAULT_CACHE_LIMIT))
+                    cache_limit = int(raw_limit)
+                except (TypeError, ValueError):
+                    cache_limit = DEFAULT_CACHE_LIMIT
+                if cache_limit < 0:
+                    cache_limit = 0
+                try:
+                    api_port = int(data.get("api_port", 8080))
+                except (TypeError, ValueError):
+                    api_port = 8080
+                if not (1 <= api_port <= 65535):
+                    api_port = 8080
                 return {
                     "market": market,
                     "intervals": intervals,
@@ -568,6 +667,11 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
                     "show_home_status": bool(data.get("show_home_status", True)),
                     "ui_refresh_mode": refresh_mode,
                     "ui_refresh_sec": refresh_sec,
+                    "cache_limit": cache_limit,
+                    "api_port": api_port,
+                    "api_enabled": bool(data.get("api_enabled", False)),
+                    "ws_enabled": bool(data.get("ws_enabled", True)),
+                    "daemon_mode": bool(data.get("daemon_mode", False)),
                     "symbols": symbols,
                 }
         except Exception:
@@ -593,6 +697,11 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
         "show_home_status": True,
         "ui_refresh_mode": "timer",
         "ui_refresh_sec": 1.0,
+        "cache_limit": int(getattr(args, "cache_limit", DEFAULT_CACHE_LIMIT)),
+        "api_port": 8080,
+        "api_enabled": False,
+        "ws_enabled": True,
+        "daemon_mode": False,
         "symbols": symbols,
     }
     _save_interactive_state(cache_dir, state)
@@ -609,7 +718,178 @@ def _save_interactive_state(cache_dir: str, state: Dict[str, Any]) -> None:
         "show_home_status": bool(state.get("show_home_status", True)),
         "ui_refresh_mode": str(state.get("ui_refresh_mode", "timer")),
         "ui_refresh_sec": float(state.get("ui_refresh_sec", 1.0)),
+        "cache_limit": int(state.get("cache_limit", DEFAULT_CACHE_LIMIT)),
+        "api_port": int(state.get("api_port", 8080)),
+        "api_enabled": bool(state.get("api_enabled", False)),
+        "ws_enabled": bool(state.get("ws_enabled", True)),
+        "daemon_mode": bool(state.get("daemon_mode", False)),
         "symbols": state["symbols"],
     }
     _atomic_write_json(_watchlist_file_path(cache_dir), payload)
+
+
+def format_bytes(num_bytes: int) -> str:
+    """Format byte count into a human-readable string."""
+    size = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0 or unit == "GB":
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.2f} {unit}"
+        size /= 1024.0
+    return f"{int(num_bytes)} B"
+
+
+def get_cache_stats(
+    cache_dir: str = DEFAULT_CACHE_DIR,
+    market: Optional[str] = None,
+    watchlist_symbols: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Compute file counts, disk usage, and orphaned symbol directories under cache_dir."""
+    root = Path(cache_dir)
+    total_files = 0
+    total_bytes = 0
+    market_files = 0
+    market_bytes = 0
+    orphaned_symbols: List[str] = []
+    orphaned_files = 0
+    orphaned_bytes = 0
+
+    if root.is_dir():
+        for dirpath, _, filenames in os.walk(root):
+            for fname in filenames:
+                if not fname.endswith(".json") or fname in ("state.json",):
+                    continue
+                fp = Path(dirpath) / fname
+                try:
+                    sz = fp.stat().st_size
+                except OSError:
+                    sz = 0
+                total_files += 1
+                total_bytes += sz
+
+        if market:
+            mkt_dir = root / market.strip().lower()
+            keep_set = {normalize_symbol(s) for s in (watchlist_symbols or [])}
+            if mkt_dir.is_dir():
+                for sym_dir in sorted(mkt_dir.iterdir()):
+                    if not sym_dir.is_dir():
+                        continue
+                    sym_files = 0
+                    sym_bytes = 0
+                    for dp, _, fns in os.walk(sym_dir):
+                        for fn in fns:
+                            if not fn.endswith(".json"):
+                                continue
+                            fp = Path(dp) / fn
+                            try:
+                                sz = fp.stat().st_size
+                            except OSError:
+                                sz = 0
+                            sym_files += 1
+                            sym_bytes += sz
+                    market_files += sym_files
+                    market_bytes += sym_bytes
+                    if sym_dir.name.upper() not in keep_set:
+                        orphaned_symbols.append(sym_dir.name.upper())
+                        orphaned_files += sym_files
+                        orphaned_bytes += sym_bytes
+
+    return {
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "market_files": market_files,
+        "market_bytes": market_bytes,
+        "orphaned_symbols": orphaned_symbols,
+        "orphaned_files": orphaned_files,
+        "orphaned_bytes": orphaned_bytes,
+    }
+
+
+def cleanup_orphaned_cache(
+    cache_dir: str = DEFAULT_CACHE_DIR,
+    market: str = "futures",
+    keep_symbols: Sequence[str] = (),
+) -> Dict[str, int]:
+    """Delete cached symbol directories under data/<market>/ not present in keep_symbols."""
+    mkt_dir = Path(cache_dir) / market.strip().lower()
+    if not mkt_dir.is_dir():
+        return {"removed_symbols": 0, "removed_files": 0, "freed_bytes": 0}
+
+    keep_set = {normalize_symbol(s) for s in keep_symbols}
+    removed_symbols = 0
+    removed_files = 0
+    freed_bytes = 0
+
+    for sym_dir in list(mkt_dir.iterdir()):
+        if not sym_dir.is_dir():
+            continue
+        if sym_dir.name.upper() in keep_set:
+            continue
+        for dp, _, fns in os.walk(sym_dir):
+            for fn in fns:
+                fp = Path(dp) / fn
+                try:
+                    freed_bytes += fp.stat().st_size
+                except OSError:
+                    pass
+                removed_files += 1
+        shutil.rmtree(sym_dir, ignore_errors=True)
+        removed_symbols += 1
+
+    return {
+        "removed_symbols": removed_symbols,
+        "removed_files": removed_files,
+        "freed_bytes": freed_bytes,
+    }
+
+
+def repair_watchlist_gaps(
+    symbols: Sequence[str],
+    intervals: Sequence[str] = DEFAULT_SYNC_INTERVALS,
+    market: str = "futures",
+    cache_dir: str = DEFAULT_CACHE_DIR,
+    cache_limit: int = DEFAULT_CACHE_LIMIT,
+    timeout: int = 15,
+    proxy: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Scan cached files for gaps and backfill them via REST."""
+    scanned = 0
+    gaps_found = 0
+    healed_candles = 0
+    repaired_files = 0
+
+    for sym in symbols:
+        for iv in intervals:
+            cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=cache_dir)
+            if not cached or not cached.get("candles"):
+                continue
+            scanned += 1
+            gaps = detect_candle_gaps(cached["candles"], iv)
+            if not gaps:
+                continue
+            gaps_found += len(gaps)
+            _, status = sync_ohlcv_to_cache(
+                symbol=sym,
+                interval=iv,
+                market=market,
+                cache_dir=cache_dir,
+                cache_limit=cache_limit,
+                timeout=timeout,
+                proxy=proxy,
+            )
+            repaired_files += 1
+            if "healed +" in status:
+                try:
+                    part = status.split("healed +", 1)[1].rstrip(")")
+                    healed_candles += int(part)
+                except ValueError:
+                    pass
+
+    return {
+        "scanned_files": scanned,
+        "gaps_found": gaps_found,
+        "repaired_files": repaired_files,
+        "healed_candles": healed_candles,
+    }
 

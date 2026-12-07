@@ -16,14 +16,15 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from .rest import _build_meta, _compute_ratio_result
-from .cache import (
+from ..core.cache import (
     _atomic_write_json,
     _cache_file_path,
     _ratio_cache_file_path,
+    detect_candle_gaps,
     read_cached_ohlcv,
     sync_watchlist,
 )
-from .config import (
+from ..core.config import (
     FUTURES_WS_HOSTS,
     SPOT_WS_HOSTS,
     _interval_to_ms,
@@ -257,6 +258,10 @@ class _BackgroundSyncManager:
             tick = self._live_ticks.get(key)
             return dict(tick) if tick is not None else None
 
+    def live_ticks_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return {f"{m}:{s}:{iv}": dict(v) for (m, s, iv), v in self._live_ticks.items()}
+
     def start(self) -> bool:
         with self._lock:
             if self.running and self._thread and self._thread.is_alive():
@@ -312,12 +317,16 @@ class _BackgroundSyncManager:
         cache_limit = params["cache_limit"]
         now_ms = int(time.time() * 1000)
 
-        # Per-(symbol, interval) staleness check: only REST-sync timeframes that crossed a candle boundary
+        # Per-(symbol, interval) staleness & gap check: REST-sync timeframes that crossed a candle boundary or have gaps
+        min_len = min(cache_limit, 50) if cache_limit > 0 else 50
         stale_pairs: List[Tuple[str, str]] = []
         for sym in target_symbols:
             for iv in intervals:
                 cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=cache_dir)
-                if not cached or len(cached.get("candles", [])) < min(cache_limit, 50):
+                if not cached or len(cached.get("candles", [])) < min_len:
+                    stale_pairs.append((sym, iv))
+                    continue
+                if detect_candle_gaps(cached["candles"], iv):
                     stale_pairs.append((sym, iv))
                     continue
                 iv_ms = _interval_to_ms(iv)
@@ -462,7 +471,7 @@ class _BackgroundSyncManager:
                 if candles:
                     candles[-1]["is_closed"] = True
                 candles.append(candle)
-                if len(candles) > cache_limit:
+                if cache_limit > 0 and len(candles) > cache_limit:
                     del candles[:-cache_limit]
                 dirty.add((sym, iv))
 

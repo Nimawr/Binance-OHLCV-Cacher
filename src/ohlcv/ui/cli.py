@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import List, Optional
 
-from .config import DEFAULT_CACHE_DIR, DEFAULT_CACHE_LIMIT
+from ..core.config import DEFAULT_CACHE_DIR, DEFAULT_CACHE_LIMIT
 from .tui import _InteractiveShell
 
 

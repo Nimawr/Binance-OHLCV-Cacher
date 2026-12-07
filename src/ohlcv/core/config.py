@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 
 # Official public endpoints (data-api.binance.vision avoids geo-blocking for Spot market data)
 SPOT_ENDPOINTS = [
