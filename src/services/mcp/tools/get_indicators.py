@@ -1,0 +1,180 @@
+"""MCP tool: get_indicators."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Optional
+
+from core.cache import read_cached_ohlcv
+from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+from services.indicators import compute_custom_indicators, parse_indicator_spec
+from ._common import load_state, read_cached_pair, resolve_market
+
+DEFAULT_HISTORY = 1
+MAX_HISTORY = 200
+
+TOOL_SPEC: Dict[str, Any] = {
+    "name": "ohlcv_indicators",
+    "description": (
+        "Compute technical indicators (EMA, SMA, MACD, RSI, ATR) from local cached candles "
+        "with custom periods and optional historical tail values ('history') for trend/crossover analysis."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "symbol": {
+                "type": "string",
+                "description": "Trading pair or base asset (e.g. BTCUSDT or BTC).",
+            },
+            "interval": {
+                "type": "string",
+                "description": "Candlestick timeframe (e.g. 15m, 1h, 4h, 1d). Defaults to first saved interval or '1h'.",
+            },
+            "market": {
+                "type": "string",
+                "enum": ["futures", "spot"],
+                "description": "Binance market type. Defaults to saved state market.",
+            },
+            "btcpair": {
+                "type": "boolean",
+                "description": "If true, compute indicators for both coin/USDT and coin/BTC.",
+                "default": False,
+            },
+            "indicators": {
+                "description": (
+                    "Custom indicator specification. Either a list of names "
+                    "(e.g. ['ema9', 'ema21', 'sma200', 'macd']) or an object with custom periods "
+                    "(e.g. {'ema': [9, 21, 55], 'sma': [50, 200], 'macd': {'fast': 12, 'slow': 26, 'signal': 9}})."
+                ),
+            },
+            "history": {
+                "type": "integer",
+                "description": (
+                    "Number of most recent indicator values to return (1-200). "
+                    "1 returns latest scalar values; >1 returns aligned lists with 'timestamps'."
+                ),
+                "default": DEFAULT_HISTORY,
+                "minimum": 1,
+                "maximum": MAX_HISTORY,
+            },
+        },
+        "required": ["symbol"],
+    },
+}
+
+
+def _compute_entry(
+    data: Optional[Dict[str, Any]],
+    spec: Any,
+    history: int,
+    missing_msg: str,
+) -> Dict[str, Any]:
+    if data is None:
+        return {"status": "cache_miss", "error": missing_msg}
+    candles = data.get("candles", [])
+    latest = candles[-1] if candles else None
+    latest_time = (latest.get("datetime_utc") or latest.get("open_time_utc")) if latest else None
+    return {
+        "status": "ok",
+        "candle_count": len(candles),
+        "latest_close": float(latest["close"]) if latest else None,
+        "latest_time_utc": latest_time,
+        "indicators": compute_custom_indicators(candles, spec=spec, history=history),
+    }
+
+
+def _required_candle_limit(parsed_spec: Dict[str, Any], history: int) -> int:
+    max_period = 0
+    for key in ("ema", "sma", "rsi", "atr"):
+        if parsed_spec[key]:
+            max_period = max(max_period, max(parsed_spec[key]))
+    for mcfg in parsed_spec["macd"]:
+        max_period = max(max_period, mcfg["slow"] + mcfg["signal"])
+    return min(1000, max(300, max_period + history + 50))
+
+
+def run(
+    args: Dict[str, Any],
+    *,
+    cache_dir: str = DEFAULT_CACHE_DIR,
+    timeout: int = 15,
+    proxy: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Execute the get_indicators MCP tool from local cache."""
+    del timeout, proxy
+    symbol = str(args.get("symbol") or "").strip()
+    if not symbol:
+        raise ValueError("'symbol' is required.")
+
+    raw_history = args.get("history", DEFAULT_HISTORY)
+    if isinstance(raw_history, bool) or not isinstance(raw_history, int):
+        raise ValueError("'history' must be an integer between 1 and 200.")
+    history = max(1, min(MAX_HISTORY, raw_history))
+
+    indicators_spec = args.get("indicators")
+    parsed_spec = parse_indicator_spec(indicators_spec)
+    read_limit = _required_candle_limit(parsed_spec, history)
+
+    state = load_state(cache_dir)
+    market = resolve_market(args, state)
+    norm_sym = normalize_symbol(symbol)
+    btcpair = bool(args.get("btcpair", False))
+    default_iv = state["intervals"][0] if state.get("intervals") else "1h"
+    interval = normalize_interval(str(args.get("interval") or default_iv).strip())
+
+    if not btcpair:
+        usdt_res = read_cached_ohlcv(
+            symbol=norm_sym,
+            interval=interval,
+            market=market,
+            cache_dir=cache_dir,
+            limit=read_limit,
+        )
+        entry = _compute_entry(
+            usdt_res,
+            indicators_spec,
+            history,
+            f"No cached candles for {norm_sym} {interval} ({market}).",
+        )
+        return {
+            "symbol": norm_sym,
+            "interval": interval,
+            "market": market,
+            "btcpair": False,
+            "history": history,
+            **entry,
+        }
+
+    pair = read_cached_pair(
+        symbol=norm_sym,
+        interval=interval,
+        market=market,
+        limit=read_limit,
+        cache_dir=cache_dir,
+    )
+    usdt_entry = _compute_entry(
+        pair["coin_usdt"],
+        indicators_spec,
+        history,
+        f"No cached candles for {norm_sym} {interval} ({market}).",
+    )
+    if norm_sym == "BTCUSDT":
+        btc_entry: Dict[str, Any] = {
+            "status": "not_applicable",
+            "error": "Ratio vs BTCUSDT is not applicable for BTCUSDT itself.",
+        }
+    else:
+        btc_entry = _compute_entry(
+            pair["coin_btc"],
+            indicators_spec,
+            history,
+            f"No cached ratio candles for {norm_sym}/BTCUSDT {interval} ({market}).",
+        )
+    return {
+        "symbol": norm_sym,
+        "interval": interval,
+        "market": market,
+        "btcpair": True,
+        "history": history,
+        "coin_usdt": usdt_entry,
+        "coin_btc": btc_entry,
+    }

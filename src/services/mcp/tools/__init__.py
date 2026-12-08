@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from core.config import DEFAULT_CACHE_DIR
 from . import (
+    get_indicators,
     get_multi_timeframe_summary,
     get_ohlcv,
     get_watchlist,
@@ -18,6 +19,7 @@ ToolHandler = Callable[..., Dict[str, Any]]
 _TOOL_MODULES = (
     health,
     get_ohlcv,
+    get_indicators,
     get_multi_timeframe_summary,
     get_watchlist,
     manage_watchlist,

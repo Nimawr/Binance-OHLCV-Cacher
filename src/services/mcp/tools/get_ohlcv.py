@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.cache import read_cached_ohlcv
 from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+from core.formatters import compact_ohlcv_payload
 from ._common import load_state, read_cached_pair, resolve_market
 
 DEFAULT_LIMIT = 100
@@ -14,7 +15,8 @@ TOOL_SPEC: Dict[str, Any] = {
     "name": "ohlcv_get",
     "description": (
         "Fetch cached OHLCV candlestick data for a Binance symbol across one or more timeframes, "
-        "each with its own candle limit. Optionally include synthetic coin/BTC ratio candles via 'btcpair'."
+        "each with its own candle limit, in compact [t, o, h, l, c, v] array format. "
+        "Optionally include synthetic coin/BTC ratio candles via 'btcpair'."
     ),
     "inputSchema": {
         "type": "object",
@@ -83,6 +85,16 @@ def _parse_timeframes(raw: Any) -> List[Tuple[str, int]]:
     return parsed
 
 
+def _format_entry(
+    data: Optional[Dict[str, Any]],
+    limit: int,
+    missing_error: str,
+) -> Dict[str, Any]:
+    if data is None:
+        return {"status": "cache_miss", "limit": limit, "error": missing_error}
+    return {"status": "ok", "limit": limit, "data": compact_ohlcv_payload(data)}
+
+
 def run(
     args: Dict[str, Any],
     *,
@@ -112,10 +124,10 @@ def run(
                 cache_dir=cache_dir,
                 limit=lim,
             )
-            timeframes_out[iv] = (
-                {"status": "ok", "limit": lim, "data": usdt_res}
-                if usdt_res is not None
-                else {"status": "cache_miss", "limit": lim, "error": f"No cached candles for {norm_sym} {iv} ({market})."}
+            timeframes_out[iv] = _format_entry(
+                usdt_res,
+                lim,
+                f"No cached candles for {norm_sym} {iv} ({market}).",
             )
             continue
 
@@ -126,26 +138,22 @@ def run(
             limit=lim,
             cache_dir=cache_dir,
         )
-        usdt_res = pair["coin_usdt"]
-        btc_res = pair["coin_btc"]
-        usdt_entry = (
-            {"status": "ok", "limit": lim, "data": usdt_res}
-            if usdt_res is not None
-            else {"status": "cache_miss", "limit": lim, "error": f"No cached candles for {norm_sym} {iv} ({market})."}
+        usdt_entry = _format_entry(
+            pair["coin_usdt"],
+            lim,
+            f"No cached candles for {norm_sym} {iv} ({market}).",
         )
         if norm_sym == "BTCUSDT":
             btc_entry: Dict[str, Any] = {
                 "status": "not_applicable",
                 "error": "Ratio vs BTCUSDT is not applicable for BTCUSDT itself.",
             }
-        elif btc_res is not None:
-            btc_entry = {"status": "ok", "limit": lim, "data": btc_res}
         else:
-            btc_entry = {
-                "status": "cache_miss",
-                "limit": lim,
-                "error": f"No cached ratio candles for {norm_sym}/BTCUSDT {iv} ({market}).",
-            }
+            btc_entry = _format_entry(
+                pair["coin_btc"],
+                lim,
+                f"No cached ratio candles for {norm_sym}/BTCUSDT {iv} ({market}).",
+            )
 
         timeframes_out[iv] = {
             "coin_usdt": usdt_entry,

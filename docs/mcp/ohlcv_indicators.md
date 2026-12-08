@@ -1,0 +1,62 @@
+# `ohlcv_indicators`
+
+Compute technical indicators (`EMA`, `SMA`, `MACD`, `RSI`, `ATR`, `atr_pct`) from local cached candles with custom periods and optional historical tail values (`history`) for trend and crossover analysis.
+
+- **Endpoint:** `http://127.0.0.1:8081/mcp`
+
+## Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `symbol` | `string` | Yes | — | Trading pair or base asset (e.g. `BTCUSDT` or `BTC`) |
+| `interval` | `string` | No | First saved interval or `"1h"` | Candlestick timeframe (`15m`, `1h`, `4h`, `1d`, etc.) |
+| `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `btcpair` | `boolean` | No | `false` | If `true`, compute indicators for both `coin_usdt` and `coin_btc` |
+| `indicators` | `array \| object` | No | All defaults | List of names (`["ema9", "ema21", "macd"]`) or object (`{"ema": [9, 21], "sma": [50, 200], "macd": {"fast": 12, "slow": 26, "signal": 9}}`) |
+| `history` | `integer` | No | `1` | Trailing values count (`1–200`). `1` returns latest scalars; `>1` returns lists aligned with `timestamps` |
+
+## Request Example
+
+```json
+{
+  "name": "ohlcv_indicators",
+  "arguments": {
+    "symbol": "BTCUSDT",
+    "interval": "1h",
+    "indicators": {
+      "ema": [9, 21],
+      "sma": [50, 200],
+      "macd": { "fast": 12, "slow": 26, "signal": 9 }
+    },
+    "history": 3
+  }
+}
+```
+
+## Response Example
+
+```json
+{
+  "symbol": "BTCUSDT",
+  "interval": "1h",
+  "market": "futures",
+  "btcpair": false,
+  "history": 3,
+  "status": "ok",
+  "candle_count": 300,
+  "latest_close": 95420.0,
+  "latest_time_utc": "2026-12-08T06:00:00Z",
+  "indicators": {
+    "timestamps": [1700000000000, 1700003600000, 1700007200000],
+    "ema9": [95180.5, 95240.1, 95380.4],
+    "ema21": [94995.2, 95040.7, 95140.1],
+    "sma50": [94110.0, 94155.2, 94201.6],
+    "sma200": [91850.3, 91880.7, 91912.4],
+    "macd": {
+      "macd": [120.4, 138.2, 155.9],
+      "signal": [105.1, 111.7, 120.5],
+      "histogram": [15.3, 26.5, 35.4]
+    }
+  }
+}
+```

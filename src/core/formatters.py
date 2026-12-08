@@ -7,8 +7,6 @@ import io
 import json
 from typing import Any, Dict, List
 
-from .config import _round_sig
-
 def _to_compact_dict(result: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "meta": result["meta"],
@@ -24,6 +22,25 @@ def _to_compact_dict(result: Dict[str, Any]) -> Dict[str, Any]:
                 c["is_closed"],
             ]
             for c in result["candles"]
+        ],
+    }
+
+
+def compact_ohlcv_payload(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert an OHLCV cache result into a token-efficient [t, o, h, l, c, v] array structure."""
+    return {
+        "meta": result.get("meta", {}),
+        "columns": ["t", "o", "h", "l", "c", "v"],
+        "candles": [
+            [
+                c.get("timestamp", c.get("open_time")),
+                c["open"],
+                c["high"],
+                c["low"],
+                c["close"],
+                c["volume"],
+            ]
+            for c in result.get("candles", [])
         ],
     }
 

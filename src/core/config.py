@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-APP_VERSION = "0.1.2"
+APP_VERSION = "0.2.0"
 
 # Official public endpoints (data-api.binance.vision avoids geo-blocking for Spot market data)
 SPOT_ENDPOINTS = [
@@ -49,23 +49,6 @@ COMMON_QUOTES = ("USDT", "USDC", "FDUSD", "BUSD", "BTC", "ETH", "BNB", "EUR", "T
 
 def _has_known_quote(symbol: str) -> bool:
     return any(symbol.endswith(q) and len(symbol) > len(q) for q in COMMON_QUOTES)
-
-
-def parse_ratio_symbol(raw_symbol: str) -> Optional[Tuple[str, str]]:
-    """
-    Detect explicit synthetic ratio expressions like 'SOLUSDT/BTCUSDT' or 'PEPEUSDT/BTCUSDT'.
-    Returns (numerator, denominator) if both sides are full quote-suffixed pairs; otherwise None.
-    Standard pair inputs like 'SOL/USDT' or 'SOL/BTC' return None.
-    """
-    text = raw_symbol.strip().upper()
-    if "/" not in text:
-        return None
-    parts = [p.strip().replace("-", "").replace("_", "") for p in text.split("/")]
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        return None
-    if _has_known_quote(parts[0]) and _has_known_quote(parts[1]):
-        return parts[0], parts[1]
-    return None
 
 
 def _round_sig(value: float, sig: int = 8) -> float:

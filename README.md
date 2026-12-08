@@ -1,6 +1,6 @@
 ![Binance OHLCV Cacher Banner](assets/banner.png)
 
-# Binance OHLCV Cacher (v0.1.2)
+# Binance OHLCV Cacher (v0.2.0)
 
 A lightweight, **zero-dependency** Python tool for streaming and caching Binance **Spot** and **USD-M Futures** candlestick (OHLCV) data locally as JSON.
 
@@ -22,7 +22,7 @@ Manage your watchlist from an interactive Terminal UI (TUI), keep live data sync
 - **Spot & USD-M Futures:** Switch between Binance Spot and Futures markets at any time.
 - **Interactive Terminal UI (TUI):** Manage your watchlist, inspect live prices, and view candles with keyboard navigation.
 - **Live WebSocket Streaming & Gap Backfill:** Streams real-time candlesticks and automatically detects and fills missing candle gaps via REST.
-- **Technical Indicators & BTC Pairs:** Built-in `RSI(14)`, `EMA(20/50)`, `ATR(14)`, and automatic `coin/BTC` ratio pair caching.
+- **Technical Indicators & BTC Pairs:** Built-in technical indicators (with custom periods & history via API/MCP), plus automatic `coin/BTC` ratio pair caching.
 - **Daemon Mode:** Keep WebSocket sync, Local REST API, and the MCP Server running in the background after closing the TUI.
 - **Local REST API:** Serve cached candles, indicators, and watchlist data over HTTP (`127.0.0.1:8080`).
 - **Local MCP Server:** Connect AI assistants (like Antigravity or Cursor) directly to your live cache and watchlist (`127.0.0.1:8081/mcp`).
@@ -64,11 +64,12 @@ The built-in **MCP (Model Context Protocol)** server lets AI assistants (such as
 
 | Tool | Description |
 | :--- | :--- |
-| `ohlcv_health` | Check service health, daemon status, WebSocket connection, and active market |
-| `ohlcv_get` | Get cached candlestick data across one or more timeframes, with optional BTC pair data |
-| `ohlcv_get_summary` | Get a quick price, percentage change, and indicator summary across multiple timeframes |
-| `ohlcv_get_watchlist` | View your watchlist coins, their cached timeframes, and latest prices |
-| `ohlcv_manage_watchlist` | Add or remove coins from your watchlist, with an option to delete their cached data |
+| [`ohlcv_health`](docs/mcp/ohlcv_health.md) | Service health, daemon, WebSocket, and active market status |
+| [`ohlcv_get`](docs/mcp/ohlcv_get.md) | Cached candles in compact `[t, o, h, l, c, v]` format (+ optional BTC pair) |
+| [`ohlcv_indicators`](docs/mcp/ohlcv_indicators.md) | Compute [indicators](#technical-indicators) with custom periods & `history` |
+| [`ohlcv_get_summary`](docs/mcp/ohlcv_get_summary.md) | Multi-timeframe price, % change, and customizable indicators |
+| [`ohlcv_get_watchlist`](docs/mcp/ohlcv_get_watchlist.md) | Watchlist coins, cached timeframes, and latest prices |
+| [`ohlcv_manage_watchlist`](docs/mcp/ohlcv_manage_watchlist.md) | Add/remove watchlist coins and optionally clear cache |
 
 ### MCP Client Configuration
 
@@ -98,18 +99,27 @@ The built-in local REST API lets your own trading scripts, bots, dashboards, or 
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/` | List all available API endpoints |
-| `GET` | `/api/health` | Check server status, daemon state, active market, and WebSocket sync state |
-| `GET` | `/api/watchlist` | View watchlist coins, cached USDT & BTC pair timeframes, and latest prices |
-| `GET` | `/api/ohlcv` | Get cached candlesticks (supports `symbol`, `interval`, `limit`, `vs`, and `btcpair`) |
-| `GET` | `/api/ohlcv/<SYMBOL>/<INTERVAL>` | Path-style candlestick lookup for a specific coin and timeframe |
-| `GET` | `/api/summary` | Get a multi-timeframe price, percentage change, and indicator summary |
+| `GET` | [`/`](docs/api/health.md) | List all available endpoints |
+| `GET` | [`/api/health`](docs/api/health.md) | Server, daemon, WebSocket, and market status |
+| `GET` | [`/api/watchlist`](docs/api/watchlist.md) | Watchlist coins, cached timeframes, and latest prices |
+| `GET` | [`/api/ohlcv`](docs/api/ohlcv.md) | Cached candles (`full` or `compact`, `vs`, `btcpair`) |
+| `GET` | [`/api/ohlcv/<SYMBOL>/<INTERVAL>`](docs/api/ohlcv.md) | Path-style candle lookup per coin and timeframe |
+| `GET` | [`/api/indicators`](docs/api/indicators.md) | Compute [indicators](#technical-indicators) with custom periods & `history` |
+| `GET` | [`/api/summary`](docs/api/summary.md) | Multi-timeframe price, % change, and customizable indicators |
 
-### Quick Example
+---
 
-```bash
-curl "http://127.0.0.1:8080/api/ohlcv?symbol=BTCUSDT&interval=1h&limit=20"
-```
+## Technical Indicators
+
+All indicators are computed locally in pure Python and support custom periods and historical tail values (`history`) via the MCP Server and Local REST API.
+
+| Indicator | Default | Description |
+| :--- | :--- | :--- |
+| [`EMA`](docs/indicators/ema.md) | `20, 50, 200` | Exponential Moving Average |
+| [`SMA`](docs/indicators/sma.md) | `20, 50, 200` | Simple Moving Average |
+| [`MACD`](docs/indicators/macd.md) | `12, 26, 9` | Moving Average Convergence Divergence (line, signal, histogram) |
+| [`RSI`](docs/indicators/rsi.md) | `14` | Wilder's Relative Strength Index |
+| [`ATR`](docs/indicators/atr.md) | `14` | Wilder's Average True Range (`atr14` & `atr_pct`) |
 
 ---
 
@@ -119,7 +129,7 @@ curl "http://127.0.0.1:8080/api/ohlcv?symbol=BTCUSDT&interval=1h&limit=20"
 - **Candle Retention:** You can choose how many candles to keep per symbol and timeframe (`300`, `500`, `1000`, `Unlimited`, or a custom number), and clean up unused cache files at any time.
 - **Daemon Mode (`Daemon: ON / OFF`):** Toggle directly from the Main Menu. When **ON**, exiting the TUI keeps your WebSocket stream, Local API, and MCP Server running in the background and reconnects automatically the next time you open the app.
 - **Automatic Gap Repair:** Missing candle intervals are automatically detected and filled in the background so your cached history stays complete.
-- **Technical Indicators:** `RSI(14)`, `EMA(20/50)`, and `ATR(14)` are calculated locally and available in the TUI.
+- **Technical Indicators:** Calculated locally, with custom periods and historical series available via MCP and REST API.
 - **Settings Menu:** Organized into four sections:
   - **Connection:** Connect/Disconnect WebSocket, Auto-Start on Launch, Market (`futures`/`spot`), Timeframes, HTTP Proxy
   - **Local API:** Start/stop local REST API server and configure port (`1–65535`)
