@@ -16,7 +16,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from .rest import _build_meta, _compute_ratio_result
-from ..core.cache import (
+from core.cache import (
     _atomic_write_json,
     _cache_file_path,
     _ratio_cache_file_path,
@@ -24,7 +24,7 @@ from ..core.cache import (
     read_cached_ohlcv,
     sync_watchlist,
 )
-from ..core.config import (
+from core.config import (
     FUTURES_WS_HOSTS,
     SPOT_WS_HOSTS,
     _interval_to_ms,

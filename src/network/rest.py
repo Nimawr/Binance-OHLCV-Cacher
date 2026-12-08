@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..core.config import (
+from core.config import (
     FUTURES_ENDPOINTS,
     SPOT_ENDPOINTS,
     _round_sig,

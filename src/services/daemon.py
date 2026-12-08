@@ -12,10 +12,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from ..core.cache import _atomic_write_json, _load_interactive_state
-from ..core.config import DEFAULT_CACHE_DIR, DEFAULT_CACHE_LIMIT, ms_to_iso
+from core.cache import _atomic_write_json, _load_interactive_state
+from core.config import DEFAULT_CACHE_DIR, DEFAULT_CACHE_LIMIT, ms_to_iso
+from .mcp.server import DEFAULT_MCP_PORT, _McpServerManager
 from .server import _LocalApiServerManager
-from ..network.websocket import _BackgroundSyncManager
+from network.websocket import _BackgroundSyncManager
 
 
 def daemon_pid_path(cache_dir: str = DEFAULT_CACHE_DIR) -> Path:
@@ -28,6 +29,25 @@ def daemon_status_path(cache_dir: str = DEFAULT_CACHE_DIR) -> Path:
 
 def daemon_log_path(cache_dir: str = DEFAULT_CACHE_DIR) -> Path:
     return Path(cache_dir) / "daemon.log"
+
+
+def tui_pid_path(cache_dir: str = DEFAULT_CACHE_DIR) -> Path:
+    return Path(cache_dir) / "tui.pid"
+
+
+def write_tui_pid(cache_dir: str = DEFAULT_CACHE_DIR) -> None:
+    path = tui_pid_path(cache_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(os.getpid()), encoding="utf-8")
+
+
+def clear_tui_pid(cache_dir: str = DEFAULT_CACHE_DIR) -> None:
+    path = tui_pid_path(cache_dir)
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            path.unlink()
+    except OSError:
+        pass
 
 
 def read_daemon_live_status(cache_dir: str = DEFAULT_CACHE_DIR) -> Optional[Dict[str, Any]]:
@@ -138,7 +158,10 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
             "cache_limit": int(st.get("cache_limit", getattr(args, "cache_limit", DEFAULT_CACHE_LIMIT))),
             "api_port": int(st.get("api_port", 8080)),
             "api_enabled": bool(st.get("api_enabled", False)),
+            "mcp_port": int(st.get("mcp_port", DEFAULT_MCP_PORT)),
+            "mcp_enabled": bool(st.get("mcp_enabled", False)),
             "ws_enabled": bool(st.get("ws_enabled", True)),
+            "daemon_mode": bool(st.get("daemon_mode", False)),
             "timeout": int(getattr(args, "timeout", 15)),
             "proxy": getattr(args, "proxy", None),
         }
@@ -154,6 +177,7 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
 
     bg = _BackgroundSyncManager(_get_params)
     api_mgr = _LocalApiServerManager(_get_params, get_bg=lambda: bg)
+    mcp_mgr = _McpServerManager(_get_params)
     params = _get_params()
     print(
         f"[{ms_to_iso(int(time.time() * 1000))}] Daemon started (PID {os.getpid()}) | "
@@ -165,6 +189,8 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
         bg.start()
     if params["api_enabled"]:
         api_mgr.start(port=params["api_port"])
+    if params["mcp_enabled"]:
+        mcp_mgr.start(port=params["mcp_port"])
 
     status_file = daemon_status_path(cache_dir)
     daemon_started_mono = time.monotonic()
@@ -173,6 +199,21 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
     try:
         while not stop_requested:
             cur_params = _get_params()
+            if not cur_params.get("daemon_mode", False):
+                t_pid_file = tui_pid_path(cache_dir)
+                if t_pid_file.is_file():
+                    try:
+                        t_pid = int(t_pid_file.read_text(encoding="utf-8").strip())
+                    except (OSError, ValueError):
+                        t_pid = 0
+                    if t_pid > 0 and not _is_pid_alive(t_pid):
+                        print(
+                            f"[{ms_to_iso(int(time.time() * 1000))}] "
+                            f"TUI process {t_pid} exited with Daemon OFF; stopping.",
+                            flush=True,
+                        )
+                        stop_requested = True
+                        break
             want_ws = bool(cur_params.get("ws_enabled", True)) and bool(cur_params.get("symbols"))
             if want_ws and not bg.running:
                 bg.start()
@@ -188,6 +229,15 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
             elif want_api and api_mgr.running and api_mgr.port != want_port:
                 api_mgr.restart(want_port)
 
+            want_mcp = bool(cur_params.get("mcp_enabled", False))
+            want_mcp_port = int(cur_params.get("mcp_port", DEFAULT_MCP_PORT))
+            if want_mcp and not mcp_mgr.running:
+                mcp_mgr.start(port=want_mcp_port)
+            elif not want_mcp and mcp_mgr.running:
+                mcp_mgr.stop()
+            elif want_mcp and mcp_mgr.running and mcp_mgr.port != want_mcp_port:
+                mcp_mgr.restart(want_mcp_port)
+
             snap = bg.status_dict()
             _atomic_write_json(
                 status_file,
@@ -199,6 +249,9 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
                     "api_running": api_mgr.running,
                     "api_port": api_mgr.port if api_mgr.running else want_port,
                     "api_error": api_mgr.last_error,
+                    "mcp_running": mcp_mgr.running,
+                    "mcp_port": mcp_mgr.port if mcp_mgr.running else want_mcp_port,
+                    "mcp_error": mcp_mgr.last_error,
                     "live_ticks": bg.live_ticks_snapshot(),
                 },
             )
@@ -216,6 +269,7 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
             time.sleep(0.4)
     finally:
         print(f"[{ms_to_iso(int(time.time() * 1000))}] Stopping daemon and flushing cache...", flush=True)
+        mcp_mgr.stop()
         api_mgr.stop()
         bg.stop()
         for fpath in (pid_file, status_file):
@@ -224,6 +278,14 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
                     fpath.unlink()
             except OSError:
                 pass
+        t_pid_file = tui_pid_path(cache_dir)
+        try:
+            if t_pid_file.is_file():
+                t_pid = int(t_pid_file.read_text(encoding="utf-8").strip())
+                if not _is_pid_alive(t_pid):
+                    t_pid_file.unlink()
+        except (OSError, ValueError):
+            pass
         print(f"[{ms_to_iso(int(time.time() * 1000))}] Daemon stopped.", flush=True)
     return 0
 
@@ -239,7 +301,7 @@ def start_daemon_background(args: argparse.Namespace, market_explicit: bool = Fa
     log_file = daemon_log_path(cache_dir)
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
-    cmd = [sys.executable, "-m", "ohlcv.services.daemon", "--cache-dir", cache_dir]
+    cmd = [sys.executable, "-m", "services.daemon", "--cache-dir", cache_dir]
     if market_explicit and getattr(args, "market", None):
         cmd.extend(["--market", str(args.market)])
     if getattr(args, "intervals", None):
@@ -248,7 +310,7 @@ def start_daemon_background(args: argparse.Namespace, market_explicit: bool = Fa
         cmd.extend(["--proxy", str(args.proxy)])
 
     env = os.environ.copy()
-    src_dir = str(Path(__file__).resolve().parent.parent.parent)
+    src_dir = str(Path(__file__).resolve().parent.parent)
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
 

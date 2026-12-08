@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from ..network.rest import _build_meta, _compute_ratio_result, fetch_ohlcv
+from network.rest import _build_meta, _compute_ratio_result, fetch_ohlcv
 from .config import (
     DEFAULT_CACHE_DIR,
     DEFAULT_CACHE_LIMIT,
@@ -659,6 +659,12 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
                     api_port = 8080
                 if not (1 <= api_port <= 65535):
                     api_port = 8080
+                try:
+                    mcp_port = int(data.get("mcp_port", 8081))
+                except (TypeError, ValueError):
+                    mcp_port = 8081
+                if not (1 <= mcp_port <= 65535):
+                    mcp_port = 8081
                 return {
                     "market": market,
                     "intervals": intervals,
@@ -670,6 +676,8 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
                     "cache_limit": cache_limit,
                     "api_port": api_port,
                     "api_enabled": bool(data.get("api_enabled", False)),
+                    "mcp_port": mcp_port,
+                    "mcp_enabled": bool(data.get("mcp_enabled", False)),
                     "ws_enabled": bool(data.get("ws_enabled", True)),
                     "daemon_mode": bool(data.get("daemon_mode", False)),
                     "symbols": symbols,
@@ -700,6 +708,8 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
         "cache_limit": int(getattr(args, "cache_limit", DEFAULT_CACHE_LIMIT)),
         "api_port": 8080,
         "api_enabled": False,
+        "mcp_port": 8081,
+        "mcp_enabled": False,
         "ws_enabled": True,
         "daemon_mode": False,
         "symbols": symbols,
@@ -721,6 +731,8 @@ def _save_interactive_state(cache_dir: str, state: Dict[str, Any]) -> None:
         "cache_limit": int(state.get("cache_limit", DEFAULT_CACHE_LIMIT)),
         "api_port": int(state.get("api_port", 8080)),
         "api_enabled": bool(state.get("api_enabled", False)),
+        "mcp_port": int(state.get("mcp_port", 8081)),
+        "mcp_enabled": bool(state.get("mcp_enabled", False)),
         "ws_enabled": bool(state.get("ws_enabled", True)),
         "daemon_mode": bool(state.get("daemon_mode", False)),
         "symbols": state["symbols"],

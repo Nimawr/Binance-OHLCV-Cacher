@@ -26,7 +26,7 @@ try:
 except ImportError:
     msvcrt = None  # type: ignore[assignment]
 
-from ..core.cache import (
+from core.cache import (
     _get_ohlcv_smart,
     _load_interactive_state,
     _save_interactive_state,
@@ -39,7 +39,7 @@ from ..core.cache import (
     repair_watchlist_gaps,
     sync_watchlist,
 )
-from ..core.config import (
+from core.config import (
     APP_VERSION,
     DEFAULT_CACHE_LIMIT,
     ms_to_local,
@@ -49,11 +49,19 @@ from ..core.config import (
     parse_ratio_symbol,
     utc_iso_to_local,
 )
-from ..services.daemon import get_daemon_status, read_daemon_live_status, start_daemon_background, stop_daemon
-from ..core.formatters import _format_watch_line, format_output
-from ..core.indicators import compute_indicators
-from ..services.server import _LocalApiServerManager
-from ..network.websocket import _BackgroundSyncManager
+from services.daemon import (
+    clear_tui_pid,
+    get_daemon_status,
+    read_daemon_live_status,
+    start_daemon_background,
+    stop_daemon,
+    write_tui_pid,
+)
+from core.formatters import _format_watch_line, format_output
+from core.indicators import compute_indicators
+from services.mcp.server import DEFAULT_MCP_PORT, _McpServerManager
+from services.server import _LocalApiServerManager
+from network.websocket import _BackgroundSyncManager
 
 class _C:
     """ANSI color palette (auto-disabled when stdout is not a TTY)."""
@@ -266,10 +274,8 @@ def _wait_key_timeout(
 
 APP_TITLE = f"Binance OHLCV Cacher v{APP_VERSION} — Nima Ramezani (@NimawR)"
 APP_HEADER_TITLE = f"Binance OHLCV Cacher v{APP_VERSION}"
-APP_GITHUB_URL = "https://github.com/Nimawr/Binance-OHLCV-Cacher-CLI"
+APP_GITHUB_URL = "https://github.com/Nimawr/Binance-OHLCV-Cacher"
 APP_DESCRIPTION_LINES = (
-    "Real-time Binance Spot & Futures OHLCV streamer and local JSON cache.",
-    "Auto-syncs multi-timeframe klines & COIN/BTC pairs with zero REST lag.",
     "Created by Nima Ramezani",
 )
 
@@ -306,12 +312,19 @@ def _format_duration(seconds: Optional[float]) -> str:
 
 class _InteractiveShell:
     def __init__(self, args: argparse.Namespace, market_explicit: bool) -> None:
+        self.args = args
+        self.market_explicit = market_explicit
         self.cache_dir = args.cache_dir
         self.timeout = args.timeout
         self.proxy = args.proxy
         self._started_at = time.monotonic()
         self._state_lock = threading.RLock()
+        self._state_path = Path(self.cache_dir) / "state.json"
         self.state = _load_interactive_state(self.cache_dir, args, market_explicit)
+        try:
+            self._state_mtime = self._state_path.stat().st_mtime if self._state_path.is_file() else 0.0
+        except OSError:
+            self._state_mtime = 0.0
         self.cache_limit = int(self.state.get("cache_limit", args.cache_limit))
         self._wake_event = threading.Event()
         self._wake_r_fd: Optional[int] = None
@@ -328,6 +341,7 @@ class _InteractiveShell:
                 self._wake_w_fd = None
         self.bg = _BackgroundSyncManager(self._sync_params, on_ws_event=self._notify_ui_wake)
         self.api_server = _LocalApiServerManager(self._sync_params, get_bg=lambda: self.bg)
+        self.mcp_server = _McpServerManager(self._sync_params)
 
     def _notify_ui_wake(self) -> None:
         self._wake_event.set()
@@ -397,7 +411,19 @@ class _InteractiveShell:
             )
         return _wait_key_timeout(sec, keep_tty_mode=keep_tty_mode)
 
+    def _reload_state_if_changed(self) -> None:
+        try:
+            mtime = self._state_path.stat().st_mtime if self._state_path.is_file() else 0.0
+        except OSError:
+            return
+        with self._state_lock:
+            if mtime != self._state_mtime:
+                self.state = _load_interactive_state(self.cache_dir, self.args, self.market_explicit)
+                self.cache_limit = int(self.state.get("cache_limit", self.args.cache_limit))
+                self._state_mtime = mtime
+
     def _sync_params(self) -> Dict[str, Any]:
+        self._reload_state_if_changed()
         with self._state_lock:
             symbols = list(self.state["symbols"])
             has_btc = "BTCUSDT" in symbols
@@ -410,6 +436,7 @@ class _InteractiveShell:
                 "cache_dir": self.cache_dir,
                 "cache_limit": int(self.state.get("cache_limit", self.cache_limit)),
                 "api_port": int(self.state.get("api_port", 8080)),
+                "mcp_port": int(self.state.get("mcp_port", DEFAULT_MCP_PORT)),
                 "timeout": self.timeout,
                 "proxy": self.proxy,
             }
@@ -417,6 +444,10 @@ class _InteractiveShell:
     def _save(self) -> None:
         with self._state_lock:
             _save_interactive_state(self.cache_dir, self.state)
+            try:
+                self._state_mtime = self._state_path.stat().st_mtime if self._state_path.is_file() else 0.0
+            except OSError:
+                pass
 
     def _box_inner_width(self) -> int:
         try:
@@ -430,7 +461,7 @@ class _InteractiveShell:
         inner_w = self._box_inner_width()
         border_w = inner_w + 4  # 2 spaces padding on each side
         local_time = ms_to_local(int(time.time() * 1000))[11:]
-        time_txt = f"Local: {local_time}"
+        time_txt = local_time
         left_w = max(10, inner_w - len(time_txt) - 1)
         title_trimmed = title[:left_w]
         pad = " " * max(1, inner_w - len(title_trimmed) - len(time_txt))
@@ -439,7 +470,7 @@ class _InteractiveShell:
         print(
             f"{BRIGHT_CYAN}{BOLD}║{RESET}  "
             f"{WHITE}{BOLD}{title_trimmed}{RESET}{pad}"
-            f"{DIM}Local:{RESET} {WHITE}{local_time}{RESET}  "
+            f"{WHITE}{local_time}{RESET}  "
             f"{BRIGHT_CYAN}{BOLD}║{RESET}{eol}"
         )
         if title == APP_HEADER_TITLE:
@@ -466,6 +497,24 @@ class _InteractiveShell:
             print(eol)
             for line in self._bg_status_lines():
                 print(f"{line}{eol}")
+
+    def _begin_live_frame(self, last_size: Optional[Tuple[int, int]]) -> Tuple[int, int]:
+        try:
+            cur_size = shutil.get_terminal_size((104, 29))
+            cur_wh = (cur_size.columns, cur_size.lines)
+        except Exception:
+            cur_wh = (104, 29)
+        if last_size is not None and cur_wh != last_size:
+            _clear_screen()
+        sys.stdout.write("\x1b[?7l\x1b[H")
+        sys.stdout.flush()
+        return cur_wh
+
+    @staticmethod
+    def _end_live_frame(footer_text: str) -> None:
+        eol = "\x1b[K"
+        sys.stdout.write(f"\n{footer_text}{eol}\x1b[J\x1b[?7h")
+        sys.stdout.flush()
 
     def _select_menu(
         self,
@@ -522,6 +571,7 @@ class _InteractiveShell:
         if is_live:
             _clear_screen()
         eol = "\x1b[K"
+        last_term_size: Optional[Tuple[int, int]] = None
 
         with _TtyNoEcho():
             while True:
@@ -541,8 +591,7 @@ class _InteractiveShell:
                 idx = max(0, min(idx, len(items) - 1))
 
                 if is_live:
-                    sys.stdout.write("\x1b[H")
-                    sys.stdout.flush()
+                    last_term_size = self._begin_live_frame(last_term_size)
                 else:
                     _clear_screen()
 
@@ -581,8 +630,10 @@ class _InteractiveShell:
                     nav_hint += "  •  Esc/← Back"
                 else:
                     nav_hint += "  •  q Quit"
-                tail = "\x1b[J" if is_live else ""
-                print(f"\n{DIM}  {nav_hint}{RESET}{tail}", flush=True)
+                if is_live:
+                    self._end_live_frame(f"{DIM}  {nav_hint}{RESET}")
+                else:
+                    print(f"\n{DIM}  {nav_hint}{RESET}", flush=True)
 
                 try:
                     if is_live:
@@ -1122,19 +1173,19 @@ class _InteractiveShell:
 
         selected_idx = 0
         _clear_screen()
+        last_term_size: Optional[Tuple[int, int]] = None
         with _TtyNoEcho() as tty_guard:
             while True:
                 live_mode, live_sec = self._ui_refresh_config()
                 if live_mode == "ws":
                     self._drain_ui_wake()
-                sys.stdout.write("\x1b[H")
-                sys.stdout.flush()
+                last_term_size = self._begin_live_frame(last_term_size)
                 symbols = self._render_watchlist_table(selected_idx=selected_idx)
                 total_rows = len(symbols) + 1  # coins + "+ Add Coin(s)" row
                 selected_idx = max(0, min(selected_idx, total_rows - 1))
                 prefix = self._refresh_hint_prefix(live_mode, live_sec)
                 hint = f"{prefix}↑/↓ Select  •  Enter Open  •  a Add Coin  •  1-9 Quick Pick  •  Esc/b Back"
-                print(f"\n  {DIM}{hint}{RESET}\x1b[J", flush=True)
+                self._end_live_frame(f"  {DIM}{hint}{RESET}")
                 try:
                     key = self._wait_live_key(live_mode, live_sec, keep_tty_mode=True)
                 except (KeyboardInterrupt, EOFError):
@@ -1285,12 +1336,35 @@ class _InteractiveShell:
         else:
             api_txt = _C.wrap(f"OFF (:{shown_port})", RED)
 
+        mcp_port = int(params.get("mcp_port", DEFAULT_MCP_PORT))
+        if d_status["running"] and d_live is not None:
+            mcp_is_on = bool(d_live.get("mcp_running", False))
+            shown_mcp_port = int(d_live.get("mcp_port", mcp_port))
+        else:
+            mcp_is_on = self.mcp_server.running
+            shown_mcp_port = self.mcp_server.port if mcp_is_on else mcp_port
+        mcp_txt = _C.wrap(f"ON :{shown_mcp_port}", BRIGHT_GREEN, BOLD) if mcp_is_on else _C.wrap(f"OFF (:{shown_mcp_port})", RED)
+
+        d_status = get_daemon_status(self.cache_dir)
+        daemon_mode = bool(self.state.get("daemon_mode", False))
+        if daemon_mode and d_status["running"]:
+            d_pid = d_status["pid"]
+            daemon_txt = _C.wrap(f"ON (PID {d_pid})", BRIGHT_GREEN, BOLD)
+        elif daemon_mode:
+            daemon_txt = _C.wrap("ON", BRIGHT_GREEN, BOLD)
+        else:
+            daemon_txt = _C.wrap("OFF", DIM)
+
         conn_line = (
             f"    {DIM}Conn  :{RESET} {state_txt} {DIM}({ws_uptime}){RESET} {DIM}•{RESET} "
             f"{DIM}Msgs:{RESET} {BRIGHT_CYAN}{st.get('messages', 0)}{RESET} {DIM}•{RESET} "
             f"{DIM}Flushes:{RESET} {BRIGHT_CYAN}{st['cycles']}{RESET} {DIM}•{RESET} "
-            f"{DIM}Sync:{RESET} {WHITE}{sync_short}{RESET} {DIM}•{RESET} "
-            f"{DIM}API:{RESET} {api_txt}"
+            f"{DIM}Sync:{RESET} {WHITE}{sync_short}{RESET}"
+        )
+        server_line = (
+            f"    {DIM}Server:{RESET} {DIM}API:{RESET} {api_txt} {DIM}•{RESET} "
+            f"{DIM}MCP:{RESET} {mcp_txt} {DIM}•{RESET} "
+            f"{DIM}Daemon:{RESET} {daemon_txt}"
         )
         cfg_line = (
             f"    {DIM}Config:{RESET} {mkt_txt} {DIM}•{RESET} "
@@ -1301,15 +1375,6 @@ class _InteractiveShell:
         )
         if self.proxy:
             cfg_line += f" {DIM}•{RESET} {DIM}Proxy:{RESET} {BRIGHT_CYAN}{self.proxy}{RESET}"
-        d_status = get_daemon_status(self.cache_dir)
-        daemon_mode = bool(self.state.get("daemon_mode", False))
-        if daemon_mode and d_status["running"]:
-            d_pid = d_status["pid"]
-            cfg_line += f" {DIM}•{RESET} {DIM}Daemon:{RESET} {_C.wrap(f'ON (PID {d_pid})', BRIGHT_GREEN, BOLD)}"
-        elif daemon_mode:
-            cfg_line += f" {DIM}•{RESET} {DIM}Daemon:{RESET} {_C.wrap('ON', BRIGHT_GREEN, BOLD)}"
-        else:
-            cfg_line += f" {DIM}•{RESET} {DIM}Daemon:{RESET} {_C.wrap('OFF', DIM)}"
 
         border_w = self._box_inner_width() + 4
         sec_title = "Status"
@@ -1322,6 +1387,7 @@ class _InteractiveShell:
                 f"{BRIGHT_CYAN}{BOLD}{bar}{RESET}"
             ),
             conn_line,
+            server_line,
             cfg_line,
         ]
         if st.get("last_error"):
@@ -1467,6 +1533,15 @@ class _InteractiveShell:
             shown_port = self.api_server.port if api_on else api_port
         api_txt = _C.wrap(f"ON :{shown_port}", BRIGHT_GREEN, BOLD) if api_on else _C.wrap(f"OFF (:{shown_port})", RED)
 
+        mcp_port = int(self.state.get("mcp_port", DEFAULT_MCP_PORT))
+        if d_status["running"]:
+            mcp_on = bool((d_live or {}).get("mcp_running", self.state.get("mcp_enabled", False)))
+            shown_mcp_port = int((d_live or {}).get("mcp_port", mcp_port))
+        else:
+            mcp_on = self.mcp_server.running
+            shown_mcp_port = self.mcp_server.port if mcp_on else mcp_port
+        mcp_txt = _C.wrap(f"ON :{shown_mcp_port}", BRIGHT_GREEN, BOLD) if mcp_on else _C.wrap(f"OFF (:{shown_mcp_port})", RED)
+
         rf_mode, rf_sec = self._ui_refresh_config()
         rf_txt = "WS" if rf_mode == "ws" else ("Manual" if rf_mode == "manual" else f"{rf_sec:g}s")
         cur_limit = int(self.state.get("cache_limit", self.cache_limit))
@@ -1475,6 +1550,7 @@ class _InteractiveShell:
         return [
             ("connection", f"Connection  ({ws_txt})", f"{params['market']} • {','.join(params['intervals'])} • WebSocket, proxy"),
             ("local_api", f"Local API   ({api_txt})", "Start/stop local REST API server & configure port"),
+            ("mcp_server", f"MCP Server  ({mcp_txt})", "Start/stop local MCP HTTP server & configure port"),
             ("general", "General", f"Refresh ({rf_txt}) • Limit ({lim_txt}) • Cache storage, BTC pair, status"),
             ("back", "Back", "Return to Main Menu"),
         ]
@@ -1507,28 +1583,150 @@ class _InteractiveShell:
             ("back", "Back", "Return to Settings"),
         ]
 
-    def _build_local_api_settings_items(self) -> List[Tuple[str, str, str]]:
+    def _build_service_settings_items(
+        self,
+        *,
+        label: str,
+        enabled_key: str,
+        port_key: str,
+        default_port: int,
+        live_running_key: str,
+        live_port_key: str,
+        mgr: Any,
+        url_suffix: str = "",
+    ) -> List[Tuple[str, str, str]]:
         d_status = get_daemon_status(self.cache_dir)
         d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
         with self._state_lock:
-            api_port = int(self.state.get("api_port", 8080))
+            port = int(self.state.get(port_key, default_port))
         if d_status["running"]:
-            api_running = bool((d_live or {}).get("api_running", self.state.get("api_enabled", False)))
-            shown_port = int((d_live or {}).get("api_port", api_port))
+            running = bool((d_live or {}).get(live_running_key, self.state.get(enabled_key, False)))
+            shown_port = int((d_live or {}).get(live_port_key, port))
         else:
-            api_running = self.api_server.running
-            shown_port = self.api_server.port if api_running else api_port
-        api_state_val = _C.wrap("ON", BRIGHT_GREEN, BOLD) if api_running else _C.wrap("OFF", RED)
-        api_hint = (
-            f"Listening on http://127.0.0.1:{shown_port} (Enter to stop)"
-            if api_running
-            else f"Start local REST API on 127.0.0.1:{api_port}"
+            running = mgr.running
+            shown_port = mgr.port if running else port
+        state_val = _C.wrap("ON", BRIGHT_GREEN, BOLD) if running else _C.wrap("OFF", RED)
+        hint = (
+            f"Listening on http://127.0.0.1:{shown_port}{url_suffix} (Enter to stop)"
+            if running
+            else f"Start {label} on http://127.0.0.1:{port}{url_suffix}"
         )
         return [
-            ("api_toggle", f"REST API Server: {api_state_val}", api_hint),
-            ("api_port", f"REST API Port: {_C.wrap(str(api_port), BRIGHT_CYAN, BOLD)}", "Change local REST API port (1-65535)"),
+            ("toggle", f"{label}: {state_val}", hint),
+            ("port", f"{label} Port: {_C.wrap(str(port), BRIGHT_CYAN, BOLD)}", f"Change {label} port (1-65535)"),
             ("back", "Back", "Return to Settings"),
         ]
+
+    def _submenu_service_settings(
+        self,
+        *,
+        breadcrumb: str,
+        label: str,
+        enabled_key: str,
+        port_key: str,
+        default_port: int,
+        live_running_key: str,
+        live_port_key: str,
+        mgr: Any,
+        url_suffix: str = "",
+    ) -> Optional[str]:
+        last = 0
+        build_fn = lambda: self._build_service_settings_items(
+            label=label,
+            enabled_key=enabled_key,
+            port_key=port_key,
+            default_port=default_port,
+            live_running_key=live_running_key,
+            live_port_key=live_port_key,
+            mgr=mgr,
+            url_suffix=url_suffix,
+        )
+        while True:
+            items = build_fn()
+            choice = self._select_menu(
+                breadcrumb,
+                build_fn,
+                allow_back=True,
+                initial_index=last,
+                use_ui_refresh=True,
+            )
+            if choice == "__EXIT__":
+                return "__EXIT__"
+            if choice is None or choice == "back":
+                return None
+            last = next((i for i, it in enumerate(items) if it[0] == choice), 0)
+
+            if choice == "toggle":
+                d_status = get_daemon_status(self.cache_dir)
+                d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
+                cur_on = (
+                    bool((d_live or {}).get(live_running_key, False))
+                    if d_status["running"]
+                    else bool(self.state.get(enabled_key, False))
+                )
+                with self._state_lock:
+                    new_en = not cur_on
+                    self.state[enabled_key] = new_en
+                    if not d_status["running"] and new_en:
+                        self.state["ws_enabled"] = bool(self.state.get("auto_start_bg", False))
+                    self._save()
+                if new_en and not d_status["running"]:
+                    self._ensure_daemon_running()
+            elif choice == "port":
+                with self._state_lock:
+                    cur_port = int(self.state.get(port_key, default_port))
+                _clear_screen()
+                self._render_status_header(f"{breadcrumb}  ›  Port")
+                print(f"\n  {DIM}Current port: {cur_port}{RESET}")
+                try:
+                    raw = input(f"  {BRIGHT_CYAN}New port (1-65535):{RESET} ").strip()
+                    if raw:
+                        new_port = int(raw)
+                        if not (1 <= new_port <= 65535):
+                            raise ValueError("Port must be between 1 and 65535.")
+                        with self._state_lock:
+                            self.state[port_key] = new_port
+                            self._save()
+                        d_status = get_daemon_status(self.cache_dir)
+                        if d_status["running"]:
+                            print(f"  {GREEN}{label} port saved ({new_port}); background service will apply it.{RESET}")
+                        elif mgr.running:
+                            ok = mgr.restart(new_port)
+                            if not ok:
+                                print(f"  {RED}[WARN] Saved port {new_port}, but restart failed: {mgr.last_error}{RESET}")
+                            else:
+                                print(f"  {GREEN}{label} restarted on 127.0.0.1:{new_port}{url_suffix}{RESET}")
+                        else:
+                            print(f"  {GREEN}{label} port set to {new_port}.{RESET}")
+                        _pause()
+                except Exception as exc:
+                    print(f"  {RED}[ERROR] {exc}{RESET}")
+                    _pause()
+
+    def _submenu_settings_local_api(self) -> Optional[str]:
+        return self._submenu_service_settings(
+            breadcrumb="Home  ›  Settings  ›  Local API",
+            label="REST API Server",
+            enabled_key="api_enabled",
+            port_key="api_port",
+            default_port=8080,
+            live_running_key="api_running",
+            live_port_key="api_port",
+            mgr=self.api_server,
+        )
+
+    def _submenu_settings_mcp(self) -> Optional[str]:
+        return self._submenu_service_settings(
+            breadcrumb="Home  ›  Settings  ›  MCP Server",
+            label="MCP Server",
+            enabled_key="mcp_enabled",
+            port_key="mcp_port",
+            default_port=DEFAULT_MCP_PORT,
+            live_running_key="mcp_running",
+            live_port_key="mcp_port",
+            mgr=self.mcp_server,
+            url_suffix="/mcp",
+        )
 
     def _build_general_settings_items(self) -> List[Tuple[str, str, str]]:
         params = self._sync_params()
@@ -1927,6 +2125,8 @@ class _InteractiveShell:
                 res = self._submenu_settings_connection()
             elif choice == "local_api":
                 res = self._submenu_settings_local_api()
+            elif choice == "mcp_server":
+                res = self._submenu_settings_mcp()
             elif choice == "general":
                 res = self._submenu_settings_general()
             if res == "__EXIT__":
@@ -1935,13 +2135,15 @@ class _InteractiveShell:
     def run(self) -> int:
         _set_terminal_title(APP_TITLE)
         signal.signal(signal.SIGINT, signal.default_int_handler)
+        write_tui_pid(self.cache_dir)
 
         # Attach to existing background service if running; otherwise start it if auto-start or API is enabled.
         d_status = get_daemon_status(self.cache_dir)
         if not d_status["running"]:
             want_ws = bool(self.state.get("auto_start_bg", False)) and bool(self.state.get("symbols"))
             want_api = bool(self.state.get("api_enabled", False))
-            if want_ws or want_api:
+            want_mcp = bool(self.state.get("mcp_enabled", False))
+            if want_ws or want_api or want_mcp:
                 with self._state_lock:
                     self.state["ws_enabled"] = want_ws
                     self._save()
@@ -1995,7 +2197,7 @@ class _InteractiveShell:
                     self._save()
                 if new_mode and not get_daemon_status(self.cache_dir)["running"]:
                     params = self._sync_params()
-                    if params["symbols"] or self.state.get("api_enabled", False):
+                    if params["symbols"] or self.state.get("api_enabled", False) or self.state.get("mcp_enabled", False):
                         with self._state_lock:
                             self.state["ws_enabled"] = bool(params["symbols"])
                             self._save()
@@ -2004,8 +2206,10 @@ class _InteractiveShell:
                 break
 
         keep_daemon = bool(self.state.get("daemon_mode", False))
+        clear_tui_pid(self.cache_dir)
         if not keep_daemon and get_daemon_status(self.cache_dir)["running"]:
             stop_daemon(self.cache_dir)
+        self.mcp_server.stop()
         self.api_server.stop()
         self.bg.stop()
         self._close_wake_pipe()
