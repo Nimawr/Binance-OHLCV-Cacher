@@ -1,6 +1,6 @@
 ![Binance OHLCV Cacher Banner](assets/banner.png)
 
-# Binance OHLCV Cacher (v0.2.0)
+# Binance OHLCV Cacher (v0.3.0)
 
 A lightweight, **zero-dependency** Python tool for streaming and caching Binance **Spot** and **USD-M Futures** candlestick (OHLCV) data locally as JSON.
 
@@ -10,9 +10,9 @@ Manage your watchlist from an interactive Terminal UI (TUI), keep live data sync
 
 ## Screenshots
 
-![Main Menu](assets/MainMenu.png)
-
 ![Watchlist](assets/WatchList.png)
+
+![MCP Chart](assets/Chart.png)
 
 ---
 
@@ -25,7 +25,7 @@ Manage your watchlist from an interactive Terminal UI (TUI), keep live data sync
 - **Technical Indicators & BTC Pairs:** Built-in technical indicators (with custom periods & history via API/MCP), plus automatic `coin/BTC` ratio pair caching.
 - **Daemon Mode:** Keep WebSocket sync, Local REST API, and the MCP Server running in the background after closing the TUI.
 - **Local REST API:** Serve cached candles, indicators, and watchlist data over HTTP (`127.0.0.1:8080`).
-- **Local MCP Server:** Connect AI assistants (like Antigravity or Cursor) directly to your live cache and watchlist (`127.0.0.1:8081/mcp`).
+- **Local MCP Server:** Connect AI assistants (like Antigravity or Cursor) directly to your live cache, watchlist, and native PNG candlestick charts (`127.0.0.1:8081/mcp`).
 
 ---
 
@@ -67,6 +67,7 @@ The built-in **MCP (Model Context Protocol)** server lets AI assistants (such as
 | [`ohlcv_health`](docs/mcp/ohlcv_health.md) | Service health, daemon, WebSocket, and active market status |
 | [`ohlcv_get`](docs/mcp/ohlcv_get.md) | Cached candles in compact `[t, o, h, l, c, v]` format (+ optional BTC pair) |
 | [`ohlcv_indicators`](docs/mcp/ohlcv_indicators.md) | Compute [indicators](#technical-indicators) with custom periods & `history` |
+| [`ohlcv_chart`](docs/mcp/ohlcv_chart.md) | Render a clean dark-mode candlestick PNG chart as a native MCP image |
 | [`ohlcv_get_summary`](docs/mcp/ohlcv_get_summary.md) | Multi-timeframe price, % change, and customizable indicators |
 | [`ohlcv_get_watchlist`](docs/mcp/ohlcv_get_watchlist.md) | Watchlist coins, cached timeframes, and latest prices |
 | [`ohlcv_manage_watchlist`](docs/mcp/ohlcv_manage_watchlist.md) | Add/remove watchlist coins and optionally clear cache |

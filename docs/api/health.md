@@ -22,7 +22,7 @@ curl "http://127.0.0.1:8080/api/health"
 {
   "status": "ok",
   "service": "binance-ohlcv-cacher",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "market": "futures",
   "intervals": ["15m", "1h", "4h", "1d"],
   "watchlist_count": 5,

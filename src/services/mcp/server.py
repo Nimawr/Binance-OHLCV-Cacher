@@ -128,13 +128,17 @@ class McpDispatcher:
                         timeout=opts["timeout"],
                         proxy=opts["proxy"],
                     )
-                    result = {
-                        "content": [
+                    if isinstance(tool_output, dict) and "_mcp_content" in tool_output:
+                        content_blocks = tool_output.pop("_mcp_content")
+                    else:
+                        content_blocks = [
                             {
                                 "type": "text",
                                 "text": json.dumps(tool_output, ensure_ascii=False),
                             }
-                        ],
+                        ]
+                    result = {
+                        "content": content_blocks,
                         "structuredContent": tool_output,
                         "isError": False,
                     }
