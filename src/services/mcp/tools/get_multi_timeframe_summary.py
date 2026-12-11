@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from core.cache import read_cached_ohlcv
-from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, _interval_to_ms, normalize_interval, normalize_symbol
 from services.indicators import compute_custom_indicators, compute_indicators, parse_indicator_spec
-from ._common import load_state, read_cached_pair, resolve_market
+from ._common import (
+    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_cached_pair, resolve_closed_only, resolve_market,
+)
 
-DEFAULT_SUMMARY_INTERVALS = ("15m", "1h", "4h", "1d")
+SUMMARY_CANDLE_LIMIT = 300
 
 TOOL_SPEC: Dict[str, Any] = {
     "name": "ohlcv_get_summary",
@@ -28,13 +30,17 @@ TOOL_SPEC: Dict[str, Any] = {
             "intervals": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "List of timeframes to summarize (defaults to saved intervals or 15m, 1h, 4h, 1d).",
+                "description": (
+                    "Timeframes to summarize. Omit or pass an empty array to use only timeframes with cached "
+                    "candles for this symbol and market. Explicitly requested timeframes without data are unavailable."
+                ),
             },
             "market": {
                 "type": "string",
                 "enum": ["futures", "spot"],
                 "description": "Binance market type. Defaults to saved state market.",
             },
+            "closed_only": CLOSED_ONLY_PROPERTY,
             "btcpair": {
                 "type": "boolean",
                 "description": "If true, include summary for both coin/USDT and coin/BTC per timeframe.",
@@ -56,11 +62,16 @@ TOOL_SPEC: Dict[str, Any] = {
 def _summarize_candles(
     data: Optional[Dict[str, Any]],
     missing_msg: str,
+    interval: str,
+    closed_only: bool,
     indicators_spec: Any = None,
 ) -> Dict[str, Any]:
-    if data is None:
+    if not data or not data["candles"]:
         return {"status": "unavailable", "error": missing_msg}
-    candles = data.get("candles", [])
+    candles = candle_window(data, SUMMARY_CANDLE_LIMIT, closed_only)
+    quality = candle_quality(data, candles, interval)
+    if closed_only and not candles:
+        return {"status": "no_closed_candles", "candle_count": 0, "data_quality": quality}
     indicators = (
         compute_indicators(candles)
         if indicators_spec is None
@@ -82,6 +93,7 @@ def _summarize_candles(
         "latest_time_utc": latest_time,
         "window_change_pct": change_pct,
         "indicators": indicators,
+        "data_quality": quality,
     }
 
 
@@ -106,8 +118,21 @@ def run(
     market = resolve_market(args, state)
     norm_sym = normalize_symbol(symbol)
     btcpair = bool(args.get("btcpair", False))
-    raw_intervals = args.get("intervals") or state.get("intervals") or list(DEFAULT_SUMMARY_INTERVALS)
-    intervals: List[str] = [normalize_interval(str(iv)) for iv in raw_intervals]
+    closed_only = resolve_closed_only(args)
+    read_limit = None if closed_only else SUMMARY_CANDLE_LIMIT
+    raw_intervals = args.get("intervals")
+    if raw_intervals is not None and not isinstance(raw_intervals, list):
+        raise ValueError("'intervals' must be an array of timeframes.")
+    automatic = not raw_intervals
+    if automatic:
+        # Keep the watchlist order for configured timeframes, then check the
+        # other supported intervals in case they were cached separately.
+        intervals = list(dict.fromkeys([
+            *state.get("intervals", []),
+            *sorted(VALID_INTERVALS, key=_interval_to_ms, reverse=True),
+        ]))
+    else:
+        intervals = [normalize_interval(str(iv)) for iv in raw_intervals]
 
     timeframes: Dict[str, Any] = {}
     for iv in intervals:
@@ -117,11 +142,15 @@ def run(
                 interval=iv,
                 market=market,
                 cache_dir=cache_dir,
-                limit=300,
+                limit=read_limit,
             )
+            if automatic and (not usdt_res or not usdt_res["candles"]):
+                continue
             timeframes[iv] = _summarize_candles(
                 usdt_res,
                 f"No cached candles for {norm_sym} {iv} ({market}).",
+                interval=iv,
+                closed_only=closed_only,
                 indicators_spec=indicators_spec,
             )
             continue
@@ -130,9 +159,11 @@ def run(
             symbol=norm_sym,
             interval=iv,
             market=market,
-            limit=300,
+            limit=read_limit,
             cache_dir=cache_dir,
         )
+        if automatic and not any(data and data["candles"] for data in pair.values()):
+            continue
         if norm_sym == "BTCUSDT":
             btc_summary: Dict[str, Any] = {
                 "status": "not_applicable",
@@ -142,21 +173,30 @@ def run(
             btc_summary = _summarize_candles(
                 pair["coin_btc"],
                 f"No cached ratio candles for {norm_sym}/BTCUSDT {iv} ({market}).",
+                interval=iv,
+                closed_only=closed_only,
                 indicators_spec=indicators_spec,
             )
-        timeframes[iv] = {
+        entries = {
             "coin_usdt": _summarize_candles(
                 pair["coin_usdt"],
                 f"No cached candles for {norm_sym} {iv} ({market}).",
+                interval=iv,
+                closed_only=closed_only,
                 indicators_spec=indicators_spec,
             ),
             "coin_btc": btc_summary,
         }
+        timeframes[iv] = (
+            {key: entry for key, entry in entries.items() if entry["status"] != "unavailable"}
+            if automatic else entries
+        )
 
     return {
         "symbol": norm_sym,
         "market": market,
         "btcpair": btcpair,
-        "intervals": intervals,
+        "closed_only": closed_only,
+        "intervals": list(timeframes) if automatic else intervals,
         "timeframes": timeframes,
     }

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from itertools import islice
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from core.cache import (
     _load_interactive_state,
+    detect_candle_gaps,
     read_cached_ohlcv,
     read_cached_ratio_ohlcv,
     sync_ratio_to_cache,
@@ -14,11 +16,49 @@ from core.cache import (
 from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
 
 VALID_MARKETS = ("futures", "spot")
+CLOSED_ONLY_PROPERTY = {
+    "type": "boolean",
+    "description": "Use only closed candles. Apply candle limits after filtering.",
+    "default": False,
+}
+
+
+def resolve_closed_only(args: Dict[str, Any]) -> bool:
+    closed_only = args.get("closed_only", False)
+    if not isinstance(closed_only, bool):
+        raise ValueError("'closed_only' must be a boolean.")
+    return closed_only
+
+
+def candle_window(data: Dict[str, Any], limit: int, closed_only: bool) -> List[Dict[str, Any]]:
+    candles = data["candles"]
+    if closed_only:
+        # The cache reader supplies the full history in this mode so an open candle
+        # cannot take the place of an older closed candle within the requested limit.
+        selected = list(islice((c for c in reversed(candles) if c.get("is_closed") is True), limit))
+        selected.reverse()
+        return selected
+    return candles if len(candles) <= limit else candles[-limit:]
+
+
+def candle_quality(data: Dict[str, Any], candles: List[Dict[str, Any]], interval: str) -> Dict[str, Any]:
+    gaps = detect_candle_gaps(candles, interval)
+    tail_count = len(candles)
+    if gaps:
+        last_gap_end = gaps[-1][1]
+        tail_count = sum(int(c.get("timestamp", c.get("open_time"))) > last_gap_end for c in candles)
+    return {
+        "status": "gapped" if gaps else ("continuous" if candles else "empty"),
+        "fetched_at_utc": data["meta"].get("fetched_at_utc"),
+        "missing_candle_count": sum(count for _, _, count in gaps),
+        "contiguous_tail_count": tail_count,
+        "latest_candle_closed": candles[-1].get("is_closed") if candles else None,
+    }
 
 
 def load_state(cache_dir: str = DEFAULT_CACHE_DIR) -> Dict[str, Any]:
     """Load persisted interactive state without requiring CLI args."""
-    dummy_args = SimpleNamespace(market=None, intervals=None, cache_limit=None)
+    dummy_args = SimpleNamespace(market="futures", intervals=None)
     return _load_interactive_state(cache_dir, dummy_args, market_explicit=False)
 
 
@@ -35,7 +75,7 @@ def read_cached_pair(
     symbol: str,
     interval: str,
     market: str,
-    limit: int,
+    limit: Optional[int],
     cache_dir: str = DEFAULT_CACHE_DIR,
 ) -> Dict[str, Any]:
     """Read cached coin/USDT and coin/BTC candles without making network requests."""
@@ -59,7 +99,7 @@ def read_cached_pair(
             cache_dir=cache_dir,
             limit=limit,
         )
-        if btc_res is None and usdt_res is not None:
+        if btc_res is None and usdt_res and usdt_res["candles"]:
             sync_ratio_to_cache(
                 numerator=norm_sym,
                 denominator="BTCUSDT",

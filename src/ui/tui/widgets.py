@@ -37,7 +37,7 @@ class _WidgetsMixin:
             cols = 104
         return min(96, max(72, cols - 8))
 
-    def _render_status_header(self, title: str) -> None:
+    def _render_status_header(self, title: str, status_lines: Optional[List[str]] = None) -> None:
         eol = "\x1b[K" if sys.stdout.isatty() else ""
         inner_w = self._box_inner_width()
         border_w = inner_w + 4
@@ -76,7 +76,7 @@ class _WidgetsMixin:
             show_status = bool(self.state.get("show_home_status", True))
         if show_status:
             print(eol)
-            for line in self._bg_status_lines():
+            for line in self._bg_status_lines() if status_lines is None else status_lines:
                 print(f"{line}{eol}")
 
     def _begin_live_frame(self, last_size: Optional[Tuple[int, int]]) -> Tuple[int, int]:

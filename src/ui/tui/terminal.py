@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import select
+import socket
 import sys
 import threading
 import time
@@ -65,6 +66,7 @@ GREEN = _C._code("\x1b[32m")
 BRIGHT_GREEN = _C._code("\x1b[92m")
 YELLOW = _C._code("\x1b[33m")
 BRIGHT_YELLOW = _C._code("\x1b[93m")
+ORANGE = _C._code("\x1b[38;5;208m")
 RED = _C._code("\x1b[31m")
 BRIGHT_RED = _C._code("\x1b[91m")
 MAGENTA = _C._code("\x1b[35m")
@@ -205,6 +207,7 @@ def _wait_key_timeout(
     wake_fd: Optional[int] = None,
     wake_event: Optional[threading.Event] = None,
     keep_tty_mode: bool = False,
+    wake_socket: Optional[socket.socket] = None,
 ) -> Optional[str]:
     """Wait up to `timeout_sec` for a keypress on TTY (or wake signal); return key name or None."""
     if os.name == "nt" and msvcrt is not None:
@@ -214,12 +217,18 @@ def _wait_key_timeout(
                 return _read_key()
             if wake_event is not None and wake_event.is_set():
                 return None
-            time.sleep(0.05)
+            if wake_socket is not None:
+                if select.select([wake_socket], [], [], 0.05)[0]:
+                    return None
+            else:
+                time.sleep(0.05)
         return None
 
     if termios is not None and tty is not None and sys.stdin.isatty():
         fd = sys.stdin.fileno()
         fds = [fd] + ([wake_fd] if wake_fd is not None else [])
+        if wake_socket is not None:
+            fds.append(wake_socket)
         if keep_tty_mode:
             r, _, _ = select.select(fds, [], [], timeout_sec)
             if not r or fd not in r:

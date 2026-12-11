@@ -11,13 +11,36 @@ Fetch cached OHLCV candlestick data for a Binance symbol across one or more time
 | `symbol` | `string` | Yes | — | Trading pair or base asset (e.g. `SOLUSDT` or `SOL`) |
 | `timeframes` | `array` | No | `[{"interval": "1h", "limit": 100}]` | List of `{"interval": string, "limit": int (1–1000)}` objects |
 | `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `start_time` | `string` or `integer` | No | Unbounded | Earliest candle opening time, inclusive |
+| `end_time` | `string` or `integer` | No | Unbounded | Latest candle opening time, inclusive |
+| `closed_only` | `boolean` | No | `false` | Return only closed candles. Each timeframe limit applies after filtering |
 | `btcpair` | `boolean` | No | `false` | If `true`, return both `coin_usdt` and `coin_btc` (`coin/BTCUSDT` ratio) |
+
+## Time range
+
+Both bounds are optional and accept ISO-8601 dates (`YYYY-MM-DD`), datetimes with optional offsets, or Unix timestamps in seconds or milliseconds. Dates and datetimes without a time zone use UTC. A date-only start begins at `00:00 UTC`, and a date-only end includes the entire UTC day.
+
+The bounds apply to candle opening times in all requested timeframes and pairs. The timeframe `limit` returns the most recent matching candles after time and closed-candle filtering. If a series is cached but has no candles in the requested range, the tool returns `empty_range` and an empty candle array. An absent series returns `cache_miss`. Range queries use the local cache.
+
+Each timeframe and pair reports `matched_count` after the date and closed-candle filters, before applying `limit`. `truncated` is `true` when `limit` cuts the number of candles returned.
 
 ## Compact Candle Format
 
 Each timeframe returns:
 - `columns`: `["t", "o", "h", "l", "c", "v"]` (`timestamp_ms`, `open`, `high`, `low`, `close`, `volume`)
 - `candles`: Array of 6-element arrays `[t, o, h, l, c, v]`
+
+## Data quality
+
+Each available timeframe (and each pair when `btcpair` is enabled) includes `data_quality` for the returned candle window.
+
+- `status` is `continuous`, `gapped`, or `empty`. The outer `status: "ok"` indicates a successful query.
+- `fetched_at_utc` is the last cache update time recorded in that series.
+- `missing_candle_count` counts missing candles between the first and last selected candles.
+- `contiguous_tail_count` counts consecutive candles from the end of the selected window back to its most recent gap.
+- `latest_candle_closed` describes the last selected candle.
+
+If a cached series contains no closed candles and `closed_only` is enabled, the entry returns `status: "no_closed_candles"` with empty-window quality information.
 
 ## Request Example
 
@@ -26,11 +49,14 @@ Each timeframe returns:
   "name": "ohlcv_get",
   "arguments": {
     "symbol": "SOL",
+    "start_time": "2023-11-14T22:13:20Z",
+    "end_time": "2023-11-15",
     "timeframes": [
       { "interval": "1h", "limit": 3 },
       { "interval": "4h", "limit": 2 }
     ],
-    "btcpair": true
+    "btcpair": true,
+    "closed_only": true
   }
 }
 ```
@@ -42,11 +68,15 @@ Each timeframe returns:
   "symbol": "SOLUSDT",
   "market": "futures",
   "btcpair": true,
+  "closed_only": true,
   "timeframes": {
     "1h": {
       "coin_usdt": {
         "status": "ok",
         "limit": 3,
+        "matched_count": 3,
+        "truncated": false,
+        "data_quality": { "status": "continuous", "fetched_at_utc": "2023-11-15T02:30:00Z", "missing_candle_count": 0, "contiguous_tail_count": 3, "latest_candle_closed": true },
         "data": {
           "meta": { "symbol": "SOLUSDT", "interval": "1h", "market": "futures" },
           "columns": ["t", "o", "h", "l", "c", "v"],
@@ -60,6 +90,9 @@ Each timeframe returns:
       "coin_btc": {
         "status": "ok",
         "limit": 3,
+        "matched_count": 3,
+        "truncated": false,
+        "data_quality": { "status": "continuous", "fetched_at_utc": "2023-11-15T02:30:00Z", "missing_candle_count": 0, "contiguous_tail_count": 3, "latest_candle_closed": true },
         "data": {
           "meta": { "symbol": "SOLUSDT/BTCUSDT", "synthetic": true, "interval": "1h" },
           "columns": ["t", "o", "h", "l", "c", "v"],

@@ -11,9 +11,12 @@ Compute technical indicators (`EMA`, `SMA`, `MACD`, `RSI`, `ATR`, `atr_pct`) fro
 | `symbol` | `string` | Yes | — | Trading pair or base asset (e.g. `BTCUSDT` or `BTC`) |
 | `interval` | `string` | No | First saved interval or `"1h"` | Candlestick timeframe (`15m`, `1h`, `4h`, `1d`, etc.) |
 | `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `closed_only` | `boolean` | No | `false` | Use only closed candles, including the indicator input window and returned history |
 | `btcpair` | `boolean` | No | `false` | If `true`, compute indicators for both `coin_usdt` and `coin_btc` |
 | `indicators` | `array \| object` | No | All defaults | List of names (`["ema9", "ema21", "macd"]`) or object (`{"ema": [9, 21], "sma": [50, 200], "macd": {"fast": 12, "slow": 26, "signal": 9}}`) |
 | `history` | `integer` | No | `1` | Trailing values count (`1–200`). `1` returns latest scalars; `>1` returns lists aligned with `timestamps` |
+
+Each available pair reports [data quality](ohlcv_get.md#data-quality) for the full indicator input window. The `history` parameter controls how many indicator values are returned.
 
 ## Request Example
 
@@ -23,6 +26,7 @@ Compute technical indicators (`EMA`, `SMA`, `MACD`, `RSI`, `ATR`, `atr_pct`) fro
   "arguments": {
     "symbol": "BTCUSDT",
     "interval": "1h",
+    "closed_only": true,
     "indicators": {
       "ema": [9, 21],
       "sma": [50, 200],
@@ -41,11 +45,13 @@ Compute technical indicators (`EMA`, `SMA`, `MACD`, `RSI`, `ATR`, `atr_pct`) fro
   "interval": "1h",
   "market": "futures",
   "btcpair": false,
+  "closed_only": true,
   "history": 3,
   "status": "ok",
   "candle_count": 300,
   "latest_close": 95420.0,
   "latest_time_utc": "2026-12-08T06:00:00Z",
+  "data_quality": { "status": "continuous", "fetched_at_utc": "2026-12-08T07:01:00Z", "missing_candle_count": 0, "contiguous_tail_count": 300, "latest_candle_closed": true },
   "indicators": {
     "timestamps": [1700000000000, 1700003600000, 1700007200000],
     "ema9": [95180.5, 95240.1, 95380.4],

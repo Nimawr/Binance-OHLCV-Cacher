@@ -7,7 +7,9 @@ from typing import Any, Dict, Optional
 from core.cache import read_cached_ohlcv
 from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
 from services.indicators import compute_custom_indicators, parse_indicator_spec
-from ._common import load_state, read_cached_pair, resolve_market
+from ._common import (
+    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_cached_pair, resolve_closed_only, resolve_market,
+)
 
 DEFAULT_HISTORY = 1
 MAX_HISTORY = 200
@@ -34,6 +36,7 @@ TOOL_SPEC: Dict[str, Any] = {
                 "enum": ["futures", "spot"],
                 "description": "Binance market type. Defaults to saved state market.",
             },
+            "closed_only": CLOSED_ONLY_PROPERTY,
             "btcpair": {
                 "type": "boolean",
                 "description": "If true, compute indicators for both coin/USDT and coin/BTC.",
@@ -67,10 +70,17 @@ def _compute_entry(
     spec: Any,
     history: int,
     missing_msg: str,
+    *,
+    interval: str,
+    limit: int,
+    closed_only: bool,
 ) -> Dict[str, Any]:
     if data is None:
         return {"status": "cache_miss", "error": missing_msg}
-    candles = data.get("candles", [])
+    candles = candle_window(data, limit, closed_only)
+    quality = candle_quality(data, candles, interval)
+    if closed_only and not candles:
+        return {"status": "no_closed_candles", "candle_count": 0, "data_quality": quality}
     latest = candles[-1] if candles else None
     latest_time = (latest.get("datetime_utc") or latest.get("open_time_utc")) if latest else None
     return {
@@ -79,6 +89,7 @@ def _compute_entry(
         "latest_close": float(latest["close"]) if latest else None,
         "latest_time_utc": latest_time,
         "indicators": compute_custom_indicators(candles, spec=spec, history=history),
+        "data_quality": quality,
     }
 
 
@@ -118,6 +129,7 @@ def run(
     market = resolve_market(args, state)
     norm_sym = normalize_symbol(symbol)
     btcpair = bool(args.get("btcpair", False))
+    closed_only = resolve_closed_only(args)
     default_iv = state["intervals"][0] if state.get("intervals") else "1h"
     interval = normalize_interval(str(args.get("interval") or default_iv).strip())
 
@@ -127,19 +139,23 @@ def run(
             interval=interval,
             market=market,
             cache_dir=cache_dir,
-            limit=read_limit,
+            limit=None if closed_only else read_limit,
         )
         entry = _compute_entry(
             usdt_res,
             indicators_spec,
             history,
             f"No cached candles for {norm_sym} {interval} ({market}).",
+            interval=interval,
+            limit=read_limit,
+            closed_only=closed_only,
         )
         return {
             "symbol": norm_sym,
             "interval": interval,
             "market": market,
             "btcpair": False,
+            "closed_only": closed_only,
             "history": history,
             **entry,
         }
@@ -148,7 +164,7 @@ def run(
         symbol=norm_sym,
         interval=interval,
         market=market,
-        limit=read_limit,
+        limit=None if closed_only else read_limit,
         cache_dir=cache_dir,
     )
     usdt_entry = _compute_entry(
@@ -156,6 +172,9 @@ def run(
         indicators_spec,
         history,
         f"No cached candles for {norm_sym} {interval} ({market}).",
+        interval=interval,
+        limit=read_limit,
+        closed_only=closed_only,
     )
     if norm_sym == "BTCUSDT":
         btc_entry: Dict[str, Any] = {
@@ -168,12 +187,16 @@ def run(
             indicators_spec,
             history,
             f"No cached ratio candles for {norm_sym}/BTCUSDT {interval} ({market}).",
+            interval=interval,
+            limit=read_limit,
+            closed_only=closed_only,
         )
     return {
         "symbol": norm_sym,
         "interval": interval,
         "market": market,
         "btcpair": True,
+        "closed_only": closed_only,
         "history": history,
         "coin_usdt": usdt_entry,
         "coin_btc": btc_entry,

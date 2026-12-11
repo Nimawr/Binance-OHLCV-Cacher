@@ -18,6 +18,7 @@ from core.cache import (
 from core.config import ms_to_local, normalize_symbol
 from core.formatters import _format_watch_line
 from services.daemon import read_daemon_live_status
+from services.daemon.live import read_watchlist_ticks, watchlist_listener
 from services.indicators import compute_indicators
 from .terminal import (
     BG_SELECT,
@@ -28,6 +29,7 @@ from .terminal import (
     CYAN,
     DIM,
     GREEN,
+    ORANGE,
     RED,
     RESET,
     WHITE,
@@ -36,15 +38,39 @@ from .terminal import (
     _TtyNoEcho,
     _clear_screen,
     _pause,
+    _wait_key_timeout,
 )
 
 
 class _WatchlistMixin:
     """Watchlist views and coin inspection actions for _InteractiveShell."""
 
-    def _render_watchlist_table(self, selected_idx: int = 0) -> List[str]:
-        self._render_status_header("Home  ›  Watchlist")
-        params = self._sync_params()
+    def _watchlist_cache_rows(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        market = params["market"]
+        rows = {}
+        for sym in params["symbols"]:
+            candles = {}
+            ratio_count = 0
+            for iv in params["intervals"]:
+                cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=self.cache_dir)
+                if cached and cached.get("candles"):
+                    candles[iv] = cached.get("meta", {})
+                if sym != "BTCUSDT":
+                    ratio = read_cached_ratio_ohlcv(sym, "BTCUSDT", iv, market=market, cache_dir=self.cache_dir)
+                    if ratio and ratio.get("candles"):
+                        ratio_count += 1
+            rows[sym] = (candles, ratio_count)
+        return rows
+
+    def _render_watchlist_table(
+        self, selected_idx: int = 0, *, params: Optional[Dict[str, Any]] = None,
+        cache_rows: Optional[Dict[str, Any]] = None, live_ticks: Optional[Dict[str, Any]] = None,
+        status_lines: Optional[List[str]] = None,
+        cache_repairs: Optional[Sequence[str]] = None,
+    ) -> List[str]:
+        self._render_status_header("Home  ›  Watchlist", status_lines=status_lines)
+        if params is None:
+            params = self._sync_params()
         symbols = params["symbols"]
         market = params["market"]
         intervals = params["intervals"]
@@ -53,34 +79,45 @@ class _WatchlistMixin:
             print(f"\n  {YELLOW}Watchlist is empty.{RESET} Press {BOLD}a{RESET} or {BOLD}Enter{RESET} to add coin(s).")
             return []
 
-        print(
-            f"\n    {BOLD}{'#':<3} {'SYMBOL':<12} {'MARKET':<9} {'PRICE':<13} {'TFs':<7} "
-            f"{'BTC PAIR':<9} {'LAST UPDATED (LOCAL)'}{RESET}"
-        )
-        print(f"  {DIM}{'─' * 78}{RESET}")
         now_ms = int(time.time() * 1000)
         eol = "\x1b[K" if sys.stdout.isatty() else ""
         market_color = BRIGHT_GREEN if market == "futures" else BRIGHT_CYAN
-        d_live = None if self.bg.running else read_daemon_live_status(self.cache_dir)
-        d_ticks = (d_live or {}).get("live_ticks", {})
+        if cache_rows is None:
+            cache_rows = self._watchlist_cache_rows(params)
+        if live_ticks is None or cache_repairs is None:
+            daemon_status = read_daemon_live_status(self.cache_dir) or {}
+            if live_ticks is None:
+                live_ticks = daemon_status.get("live_ticks", {})
+            if cache_repairs is None:
+                ws_status = self.bg.status_dict() if self.bg.running else daemon_status.get("ws", {})
+                cache_repairs = ws_status.get("cache_repairs", [])
+
+        repair_keys = set(cache_repairs)
+        tf_width = max(7, 2 * len(str(len(intervals))) + 1)
+        print(
+            f"\n    {BOLD}{'#':<3} {'SYMBOL':<12} {'MARKET':<9} {'PRICE':<13} {'TFs':<{tf_width}} "
+            f"{'BTC PAIR':<9} {'LAST UPDATED (LOCAL)'}{RESET}"
+        )
+        print(f"  {DIM}{'─' * (71 + tf_width)}{RESET}")
 
         for i, sym in enumerate(symbols):
             idx = i + 1
-            cached_tfs: List[str] = []
-            ratio_count = 0
+            tf_count = 0
+            pending = {iv for iv in intervals if f"{market}:{sym}:{iv}" in repair_keys}
+            cached_candles, ratio_count = cache_rows[sym]
             latest_price = "-"
             latest_price_ms = -1
             latest_upd_ms = 0
             for iv in intervals:
-                cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=self.cache_dir)
                 live = (
                     self.bg.get_live_tick(market, sym, iv)
                     if self.bg.running
-                    else d_ticks.get(f"{market}:{sym}:{iv}")
+                    else live_ticks.get(f"{market}:{sym}:{iv}")
                 )
-                if cached and cached.get("candles"):
-                    cached_tfs.append(iv)
-                    meta = cached.get("meta", {})
+                if iv in cached_candles or live:
+                    if iv not in pending:
+                        tf_count += 1
+                    meta = cached_candles.get(iv, {})
                     upd_ms = int(meta.get("fetched_at_ms") or meta.get("updated_at_ms") or 0)
                     close_val = meta.get("latest_close")
                     if live and int(live.get("updated_at_ms") or 0) >= upd_ms:
@@ -91,18 +128,6 @@ class _WatchlistMixin:
                     if upd_ms >= latest_price_ms and close_val is not None:
                         latest_price_ms = upd_ms
                         latest_price = str(close_val)
-                elif live:
-                    cached_tfs.append(iv)
-                    upd_ms = int(live.get("updated_at_ms") or 0)
-                    if upd_ms > latest_upd_ms:
-                        latest_upd_ms = upd_ms
-                    if upd_ms >= latest_price_ms and live.get("close") is not None:
-                        latest_price_ms = upd_ms
-                        latest_price = str(live["close"])
-                if sym != "BTCUSDT":
-                    rc = read_cached_ratio_ohlcv(sym, "BTCUSDT", iv, market=market, cache_dir=self.cache_dir)
-                    if rc and rc.get("candles"):
-                        ratio_count += 1
 
             if latest_upd_ms:
                 age_s = max(0, (now_ms - latest_upd_ms) // 1000)
@@ -111,13 +136,16 @@ class _WatchlistMixin:
             else:
                 upd_str = f"{RED}not cached{RESET}"
 
-            tf_count = len(cached_tfs)
-            if tf_count == len(intervals) and tf_count > 0:
-                tf_str = _C.wrap(f"{f'{tf_count}/{len(intervals)}':<7}", BRIGHT_GREEN)
+            if pending:
+                tf_color = ORANGE
+            elif tf_count == len(intervals) and tf_count > 0:
+                tf_color = BRIGHT_GREEN
             elif tf_count > 0:
-                tf_str = _C.wrap(f"{f'{tf_count}/{len(intervals)}':<7}", YELLOW)
+                tf_color = YELLOW
             else:
-                tf_str = _C.wrap(f"{'0':<7}", DIM)
+                tf_color = DIM
+            tf_label = f"{tf_count}/{len(intervals)}" if tf_count or pending else "0"
+            tf_str = _C.wrap(f"{tf_label:<{tf_width}}", tf_color)
 
             if sym == "BTCUSDT":
                 ratio_str = _C.wrap(f"{'-':<9}", DIM)
@@ -501,20 +529,52 @@ class _WatchlistMixin:
         selected_idx = 0
         _clear_screen()
         last_term_size: Optional[Tuple[int, int]] = None
-        with _TtyNoEcho() as tty_guard:
+        cache_signature = None
+        cache_rows: Dict[str, Any] = {}
+        daemon_ticks: Dict[str, Any] = {}
+        cache_repairs: List[str] = []
+        live_ticks: Dict[str, Any] = {}
+        status_lines: List[str] = []
+        next_cache_refresh = 0.0
+        with watchlist_listener(self.cache_dir) as listener, _TtyNoEcho() as tty_guard:
             while True:
-                live_mode, live_sec = self._ui_refresh_config()
-                if live_mode == "ws":
-                    self._drain_ui_wake()
+                self._drain_ui_wake()
+                params = self._sync_params()
+                signature = (params["market"], params["symbols"], params["intervals"])
+                now = time.monotonic()
+                if signature != cache_signature or now >= next_cache_refresh:
+                    cache_rows = self._watchlist_cache_rows(params)
+                    daemon_status = read_daemon_live_status(self.cache_dir) or {}
+                    daemon_ticks = daemon_status.get("live_ticks", {})
+                    ws_status = self.bg.status_dict() if self.bg.running else daemon_status.get("ws", {})
+                    cache_repairs = ws_status.get("cache_repairs", [])
+                    status_lines = self._bg_status_lines(refresh_config=("ws", 1.0))
+                    cache_signature = signature
+                    next_cache_refresh = now + 1.0
+                if listener is not None:
+                    read_watchlist_ticks(listener, live_ticks)
+                ticks = dict(daemon_ticks)
+                for key, tick in live_ticks.items():
+                    if tick["updated_at_ms"] >= ticks.get(key, {}).get("updated_at_ms", 0):
+                        ticks[key] = tick
                 last_term_size = self._begin_live_frame(last_term_size)
-                symbols = self._render_watchlist_table(selected_idx=selected_idx)
+                symbols = self._render_watchlist_table(
+                    selected_idx=selected_idx, params=params, cache_rows=cache_rows, live_ticks=ticks,
+                    status_lines=status_lines, cache_repairs=cache_repairs,
+                )
                 total_rows = len(symbols) + 1
                 selected_idx = max(0, min(selected_idx, total_rows - 1))
-                prefix = self._refresh_hint_prefix(live_mode, live_sec)
+                prefix = self._refresh_hint_prefix("ws", 1.0)
                 hint = f"{prefix}↑/↓ Select  •  Enter Open  •  a Add Coin  •  1-9 Quick Pick  •  Esc/b Back"
                 self._end_live_frame(f"  {DIM}{hint}{RESET}")
                 try:
-                    key = self._wait_live_key(live_mode, live_sec, keep_tty_mode=True)
+                    key = _wait_key_timeout(
+                        max(0.0, next_cache_refresh - time.monotonic()),
+                        wake_fd=self._wake_r_fd,
+                        wake_event=self._wake_event,
+                        keep_tty_mode=True,
+                        wake_socket=listener,
+                    )
                 except (KeyboardInterrupt, EOFError):
                     break
                 if key is None or key in ("r", "R"):

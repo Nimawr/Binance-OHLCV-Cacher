@@ -9,10 +9,15 @@ Summarize latest price, window percentage change, and technical indicators (`RSI
 | Parameter | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `symbol` | `string` | Yes | — | Trading pair or base asset (e.g. `BTCUSDT` or `BTC`) |
-| `intervals` | `array` | No | Saved intervals or `["15m","1h","4h","1d"]` | Timeframes to summarize |
+| `intervals` | `array` | No | Timeframes with cached candles | Timeframes to summarize. Omit or pass `[]` to discover available timeframes for the requested symbol and market |
 | `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `closed_only` | `boolean` | No | `false` | Use the latest 300 available closed candles for the summary and indicators |
 | `btcpair` | `boolean` | No | `false` | If `true`, include summaries for both `coin_usdt` and `coin_btc` |
 | `indicators` | `array \| object` | No | All defaults | Filter or customize indicators (e.g. `["ema9", "ema21", "macd"]` or `{"ema": [9, 21], "sma": [50], "macd": {"fast": 12, "slow": 26, "signal": 9}}`) |
+
+Each available pair and timeframe reports [data quality](ohlcv_get.md#data-quality) for the window used in the summary and indicator calculations.
+
+Automatic discovery includes cached timeframes outside the watchlist settings. With `btcpair`, it returns the available series at each timeframe. If there are no cached candles, `intervals` is `[]` and `timeframes` is `{}`. An explicit list keeps its request order and returns `status: "unavailable"` for requested series with no candles.
 
 ## Request Example
 
@@ -22,6 +27,7 @@ Summarize latest price, window percentage change, and technical indicators (`RSI
   "arguments": {
     "symbol": "ETHUSDT",
     "intervals": ["15m", "1h", "4h"],
+    "closed_only": true,
     "indicators": ["ema9", "ema21", "sma200", "rsi14", "macd"]
   }
 }
@@ -34,6 +40,7 @@ Summarize latest price, window percentage change, and technical indicators (`RSI
   "symbol": "ETHUSDT",
   "market": "futures",
   "btcpair": false,
+  "closed_only": true,
   "intervals": ["15m", "1h", "4h"],
   "timeframes": {
     "15m": {
@@ -42,6 +49,7 @@ Summarize latest price, window percentage change, and technical indicators (`RSI
       "latest_close": 3420.5,
       "latest_time_utc": "2026-12-08T06:15:00Z",
       "window_change_pct": 1.842,
+      "data_quality": { "status": "continuous", "fetched_at_utc": "2026-12-08T06:31:00Z", "missing_candle_count": 0, "contiguous_tail_count": 300, "latest_candle_closed": true },
       "indicators": {
         "ema9": 3412.4,
         "ema21": 3401.8,

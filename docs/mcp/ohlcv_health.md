@@ -23,7 +23,7 @@ No parameters required (`{}`).
 {
   "status": "ok",
   "service": "binance-ohlcv-cacher",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "market": "futures",
   "intervals": ["15m", "1h", "4h", "1d"],
   "watchlist_count": 5,

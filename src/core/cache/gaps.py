@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.config import (
@@ -15,6 +16,12 @@ from network import rest as _rest
 from .storage import read_cached_ohlcv
 
 
+def _month_offset(ts: int, offset: int) -> int:
+    month = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+    year, month_index = divmod(month.year * 12 + month.month - 1 + offset, 12)
+    return int(month.replace(year=year, month=month_index + 1, day=1).timestamp() * 1000)
+
+
 def detect_candle_gaps(
     candles: Sequence[Dict[str, Any]],
     interval: str,
@@ -22,25 +29,27 @@ def detect_candle_gaps(
     """
     Detect missing candle intervals in a sorted list of candles.
     Returns a list of (gap_start_ms, gap_end_ms, missing_count).
-    Skips strict gap checks for variable-length '1M' monthly candles unless > 35 days.
+    Uses calendar months for variable-length '1M' candles.
     """
     if len(candles) < 2:
         return []
     norm_iv = normalize_interval(interval)
     step_ms = _interval_to_ms(norm_iv)
-    tolerance_ms = int(step_ms * 1.2) if norm_iv == "1M" else step_ms
-
     gaps: List[Tuple[int, int, int]] = []
     for idx in range(1, len(candles)):
-        prev_ts = int(candles[idx - 1]["timestamp"])
-        curr_ts = int(candles[idx]["timestamp"])
-        diff = curr_ts - prev_ts
-        if diff > tolerance_ms:
-            missing = max(1, (diff // step_ms) - 1)
-            gap_start = prev_ts + step_ms
-            gap_end = curr_ts - step_ms
-            if gap_start <= gap_end:
-                gaps.append((gap_start, gap_end, missing))
+        prev_candle, curr_candle = candles[idx - 1], candles[idx]
+        prev_ts = int(prev_candle.get("timestamp", prev_candle.get("open_time")))
+        curr_ts = int(curr_candle.get("timestamp", curr_candle.get("open_time")))
+        if norm_iv == "1M":
+            prev_month = datetime.fromtimestamp(prev_ts / 1000, tz=timezone.utc)
+            curr_month = datetime.fromtimestamp(curr_ts / 1000, tz=timezone.utc)
+            missing = (curr_month.year - prev_month.year) * 12 + curr_month.month - prev_month.month - 1
+            if missing > 0:
+                gaps.append((_month_offset(prev_ts, 1), _month_offset(curr_ts, -1), missing))
+        else:
+            missing = (curr_ts - prev_ts) // step_ms - 1
+            if missing > 0:
+                gaps.append((prev_ts + step_ms, prev_ts + missing * step_ms, missing))
     return gaps
 
 
@@ -60,26 +69,24 @@ def _backfill_gaps_for_candles(
     if not gaps:
         return 0
 
-    step_ms = _interval_to_ms(interval)
     healed = 0
     for gap_start, gap_end, missing_count in gaps:
-        req_limit = max(missing_count + 2, 10)
         try:
             gap_res = _rest.fetch_ohlcv(
                 symbol=symbol,
                 interval=interval,
-                limit=req_limit,
+                limit=missing_count,
                 market=market,
                 start_time=str(gap_start),
-                end_time=str(gap_end + step_ms),
+                end_time=str(gap_end + 1),
                 timeout=timeout,
                 proxy=proxy,
             )
             for c in gap_res.get("candles", []):
                 ts = int(c["timestamp"])
-                if ts not in merged_by_ts:
+                if gap_start <= ts <= gap_end and ts not in merged_by_ts:
+                    merged_by_ts[ts] = c
                     healed += 1
-                merged_by_ts[ts] = c
         except Exception:
             continue
     return healed

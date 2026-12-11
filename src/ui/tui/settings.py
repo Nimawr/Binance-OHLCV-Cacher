@@ -41,7 +41,7 @@ from .terminal import (
 class _SettingsMixin:
     """Status rendering and Settings menus for _InteractiveShell."""
 
-    def _bg_status_lines(self) -> List[str]:
+    def _bg_status_lines(self, refresh_config: Optional[Tuple[str, float]] = None) -> List[str]:
         d_status = get_daemon_status(self.cache_dir)
         d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
         if d_status["running"] and d_live and isinstance(d_live.get("ws"), dict):
@@ -69,7 +69,7 @@ class _SettingsMixin:
         else:
             ratio_txt = _C.wrap("OFF", RED)
 
-        rf_mode, rf_sec = self._ui_refresh_config()
+        rf_mode, rf_sec = refresh_config or self._ui_refresh_config()
         if rf_mode == "ws":
             rf_txt = _C.wrap("WS", BRIGHT_GREEN, BOLD)
         elif rf_mode == "manual":

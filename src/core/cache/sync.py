@@ -72,63 +72,68 @@ def sync_ohlcv_to_cache(
     norm_interval = normalize_interval(interval)
     market_key = market.strip().lower()
     path = _cache_file_path(cache_dir, market_key, norm_symbol, norm_interval)
-
     existing = read_cached_ohlcv(norm_symbol, norm_interval, market=market_key, cache_dir=cache_dir)
+    result, status = _prepare_ohlcv_sync(
+        existing, norm_symbol, norm_interval, market_key, cache_limit, max_age_sec, timeout, proxy,
+    )
+    if status != "fresh_cache":
+        _atomic_write_json(path, result)
+    return result, status
+
+
+def _prepare_ohlcv_sync(
+    existing: Optional[Dict[str, Any]],
+    norm_symbol: str,
+    norm_interval: str,
+    market_key: str,
+    cache_limit: int,
+    max_age_sec: Optional[float] = None,
+    timeout: int = 15,
+    proxy: Optional[str] = None,
+) -> Tuple[Dict[str, Any], str]:
+    """Fetch and merge missing history without changing the input or writing to disk."""
     now_ms = int(time.time() * 1000)
     seed_limit = cache_limit if cache_limit > 0 else DEFAULT_CACHE_LIMIT
     min_fresh_len = min(cache_limit, 50) if cache_limit > 0 else 50
+    existing_candles = existing["candles"] if existing else []
 
-    if existing and existing["candles"]:
+    if existing_candles:
         fetched_ms = existing["meta"].get("fetched_at_ms", 0)
-        if max_age_sec is not None and len(existing["candles"]) >= min_fresh_len:
-            if (now_ms - fetched_ms) <= max_age_sec * 1000 and not detect_candle_gaps(existing["candles"], norm_interval):
+        if max_age_sec is not None and len(existing_candles) >= min_fresh_len:
+            if (now_ms - fetched_ms) <= max_age_sec * 1000 and not detect_candle_gaps(existing_candles, norm_interval):
                 return existing, "fresh_cache"
 
-    if not existing or not existing["candles"] or (cache_limit > 0 and len(existing["candles"]) < cache_limit):
-        result = _rest.fetch_ohlcv(
-            symbol=norm_symbol,
-            interval=norm_interval,
-            limit=seed_limit,
-            market=market_key,
-            timeout=timeout,
-            proxy=proxy,
-        )
-        _atomic_write_json(path, result)
-        return result, f"seeded({len(result['candles'])})"
-
-    existing_candles = existing["candles"]
-    last_ts = int(existing_candles[-1]["timestamp"])
-    delta = _rest.fetch_ohlcv(
-        symbol=norm_symbol,
-        interval=norm_interval,
-        limit=1500 if market_key == "futures" else 1000,
-        market=market_key,
-        start_time=str(last_ts),
-        timeout=timeout,
-        proxy=proxy,
-    )
+    fetch_params = {
+        "symbol": norm_symbol, "interval": norm_interval, "market": market_key,
+        "timeout": timeout, "proxy": proxy,
+    }
+    seed_status = None
+    if not existing_candles or (cache_limit > 0 and len(existing_candles) < cache_limit):
+        delta = _rest.fetch_ohlcv(limit=seed_limit, **fetch_params)
+        seed_status = "seeded"
+    else:
+        last_ts = int(existing_candles[-1]["timestamp"])
+        page_limit = 1500 if market_key == "futures" else 1000
+        delta_limit = page_limit
+        if cache_limit <= 0:
+            step_ms = 28 * 86_400_000 if norm_interval == "1M" else _interval_to_ms(norm_interval)
+            delta_limit = max(page_limit, (now_ms - last_ts) // step_ms + 2)
+        delta = _rest.fetch_ohlcv(limit=delta_limit, start_time=str(last_ts), **fetch_params)
+        if cache_limit > 0 and len(delta["candles"]) >= page_limit:
+            delta = _rest.fetch_ohlcv(limit=seed_limit, **fetch_params)
+            seed_status = "reseeded"
 
     delta_candles = delta["candles"]
-    merged_by_ts: Dict[int, Dict[str, Any]] = {int(c["timestamp"]): c for c in existing_candles}
-
-    if len(delta_candles) >= (1500 if market_key == "futures" else 1000):
-        result = _rest.fetch_ohlcv(
-            symbol=norm_symbol,
-            interval=norm_interval,
-            limit=seed_limit,
-            market=market_key,
-            timeout=timeout,
-            proxy=proxy,
-        )
-        _atomic_write_json(path, result)
-        return result, f"reseeded({len(result['candles'])})"
-
+    merged_by_ts = {int(c["timestamp"]): c for c in existing_candles}
     new_count = 0
     for c in delta_candles:
         ts = int(c["timestamp"])
         if ts not in merged_by_ts:
             new_count += 1
         merged_by_ts[ts] = c
+
+    if cache_limit > 0 and len(merged_by_ts) > cache_limit:
+        merged_by_ts = {ts: merged_by_ts[ts] for ts in sorted(merged_by_ts)[-cache_limit:]}
 
     healed_count = _backfill_gaps_for_candles(
         merged_by_ts,
@@ -139,24 +144,25 @@ def sync_ohlcv_to_cache(
         proxy=proxy,
     )
 
-    if not delta_candles and healed_count == 0:
-        existing["meta"]["fetched_at_utc"] = ms_to_iso(now_ms)
-        existing["meta"]["fetched_at_ms"] = now_ms
-        _atomic_write_json(path, existing)
-        return existing, "updated(+0)"
+    if existing and seed_status is None and not delta_candles and healed_count == 0:
+        meta = {**existing["meta"], "fetched_at_utc": ms_to_iso(now_ms), "fetched_at_ms": now_ms}
+        return {"meta": meta, "candles": existing_candles}, "updated(+0)"
 
     sorted_ts = sorted(merged_by_ts.keys())
     if cache_limit > 0 and len(sorted_ts) > cache_limit:
         sorted_ts = sorted_ts[-cache_limit:]
     merged_candles = [merged_by_ts[ts] for ts in sorted_ts]
-    for c in merged_candles[:-1]:
-        c["is_closed"] = True
+    for index, candle in enumerate(merged_candles[:-1]):
+        if not candle.get("is_closed"):
+            merged_candles[index] = {**candle, "is_closed": True}
 
-    used_endpoint = delta["meta"].get("endpoint", existing["meta"].get("endpoint", ""))
+    used_endpoint = delta["meta"].get("endpoint") or (existing["meta"].get("endpoint", "") if existing else "")
     meta = _build_meta(merged_candles, market_key, used_endpoint, norm_symbol, norm_interval, now_ms)
     updated_result = {"meta": meta, "candles": merged_candles}
-    _atomic_write_json(path, updated_result)
-    status = f"updated(+{new_count}, healed +{healed_count})" if healed_count > 0 else f"updated(+{new_count})"
+    status = f"{seed_status}({len(merged_candles)}" if seed_status else f"updated(+{new_count}"
+    if healed_count:
+        status += f", healed +{healed_count}"
+    status += ")"
     return updated_result, status
 
 
@@ -173,7 +179,7 @@ def sync_watchlist(
     pacing_sec: float = 0.12,
 ) -> Dict[str, Any]:
     """
-    Sync multiple symbols across multiple timeframes into data/<market>/<SYMBOL>/<tf>.json.
+    Sync multiple symbols and timeframes into their per-market JSON cache files.
     Prioritizes smaller timeframes first and paces REST requests to avoid 429 burst limits.
     """
     norm_symbols: List[str] = []

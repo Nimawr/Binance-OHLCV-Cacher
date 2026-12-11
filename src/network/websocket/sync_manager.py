@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from queue import Empty, SimpleQueue
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.cache import (
@@ -13,30 +14,38 @@ from core.cache import (
     _ratio_cache_file_path,
     detect_candle_gaps,
     read_cached_ohlcv,
-    sync_watchlist,
 )
 from core.config import (
     FUTURES_WS_HOSTS,
     SPOT_WS_HOSTS,
-    _interval_to_ms,
     ms_to_iso,
     normalize_interval,
     normalize_symbol,
 )
+from core.cache.storage import _publish_staged_json, _stage_json_write
 from network.rest import _build_meta, _compute_ratio_result
+from .cache_repair import CacheRepairResult, repair_cached_series
 from .client import _MiniWebSocket
+
+_CACHE_CHECK_INTERVAL_SEC = 60.0
 
 
 class _BackgroundSyncManager:
-    """Streams live Binance WebSocket klines into local JSON cache with zero REST polling."""
+    """Stream Binance klines and use REST to recover incomplete local history."""
 
-    def __init__(self, get_sync_params: Any, on_ws_event: Optional[Any] = None) -> None:
+    def __init__(
+        self, get_sync_params: Any, on_ws_event: Optional[Any] = None, on_live_tick: Optional[Any] = None,
+    ) -> None:
         self._get_sync_params = get_sync_params
         self._on_ws_event = on_ws_event
+        self._on_live_tick = on_live_tick
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._repair_thread: Optional[threading.Thread] = None
+        self._ratio_write_lock = threading.Lock()
         self._lock = threading.Lock()
         self._live_ticks: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._cache_repairs: set[str] = set()
         self.running = False
         self.cycles = 0
         self.messages = 0
@@ -64,7 +73,7 @@ class _BackgroundSyncManager:
 
     def start(self) -> bool:
         with self._lock:
-            if self.running and self._thread and self._thread.is_alive():
+            if self._thread and self._thread.is_alive():
                 return False
             self._stop_event.clear()
             self.running = True
@@ -89,6 +98,7 @@ class _BackgroundSyncManager:
             self.connected = False
             self.connected_since = None
             self._live_ticks.clear()
+            self._cache_repairs.clear()
         self._emit_ws_event()
         return True
 
@@ -106,65 +116,41 @@ class _BackgroundSyncManager:
                 last_exc = exc
         raise ConnectionError(f"Failed to connect WebSocket ({market}): {last_exc}")
 
-    def _seed_and_load(
+    def _merge_cache_repair(
         self,
-        params: Dict[str, Any],
-        target_symbols: List[str],
-        intervals: List[str],
-    ) -> Dict[Tuple[str, str], Dict[str, Any]]:
-        market = params["market"]
-        cache_dir = params["cache_dir"]
-        cache_limit = params["cache_limit"]
-        now_ms = int(time.time() * 1000)
+        repair: CacheRepairResult,
+        mem: Dict[Tuple[str, str], Dict[str, Any]],
+        dirty: set,
+        cache_limit: int,
+    ) -> Optional[str]:
+        if repair.error:
+            return repair.error
+        if repair.repaired is None:
+            return None
 
-        min_len = min(cache_limit, 50) if cache_limit > 0 else 50
-        stale_pairs: List[Tuple[str, str]] = []
-        for sym in target_symbols:
-            for iv in intervals:
-                cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=cache_dir)
-                if not cached or len(cached.get("candles", [])) < min_len:
-                    stale_pairs.append((sym, iv))
-                    continue
-                if detect_candle_gaps(cached["candles"], iv):
-                    stale_pairs.append((sym, iv))
-                    continue
-                iv_ms = _interval_to_ms(iv)
-                last_candle_ts = int(cached["candles"][-1]["timestamp"])
-                fetched_ms = int(cached.get("meta", {}).get("fetched_at_ms") or 0)
-                if (now_ms - last_candle_ts) >= iv_ms and (now_ms - fetched_ms) >= iv_ms:
-                    stale_pairs.append((sym, iv))
+        baseline = {int(c["timestamp"]): c for c in (repair.baseline or {}).get("candles", [])}
+        merged = {int(c["timestamp"]): c for c in repair.repaired["candles"]}
+        current = mem.get(repair.key, {}).get("candles", [])
+        for candle in current:
+            ts = int(candle["timestamp"])
+            fetched = merged.get(ts)
+            if fetched is None or candle != baseline.get(ts) or (candle.get("is_closed") and not fetched.get("is_closed")):
+                merged[ts] = candle
 
-        if stale_pairs:
-            try:
-                summary = sync_watchlist(
-                    symbols=target_symbols,
-                    intervals=intervals,
-                    market=market,
-                    cache_ratio=params["cache_ratio"],
-                    cache_dir=cache_dir,
-                    cache_limit=cache_limit,
-                    timeout=params["timeout"],
-                    proxy=params["proxy"],
-                    pairs=stale_pairs,
-                )
-                with self._lock:
-                    self.last_sync_utc = summary["synced_at_utc"]
-                    if summary["errors"]:
-                        first = summary["errors"][0]
-                        n_err = len(summary["errors"])
-                        prefix = f"[{n_err} errors] " if n_err > 1 else ""
-                        self.last_error = f"Seed {prefix}{first['symbol']} {first['interval']}: {first['error']}"
-            except Exception as exc:
-                with self._lock:
-                    self.last_error = f"Seed error: {exc}"
+        timestamps = sorted(merged)
+        if cache_limit > 0:
+            timestamps = timestamps[-cache_limit:]
+        candles = [merged[ts] for ts in timestamps]
+        if not candles:
+            return "no candles available after REST sync"
+        mem[repair.key] = {"meta": repair.repaired["meta"], "candles": candles}
+        dirty.add(repair.key)
 
-        mem: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for sym in target_symbols:
-            for iv in intervals:
-                cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=cache_dir)
-                if cached and cached.get("candles"):
-                    mem[(sym, iv)] = cached
-        return mem
+        gaps = detect_candle_gaps(candles, repair.key[1])
+        if gaps:
+            missing = sum(count for _, _, count in gaps)
+            return f"{missing} missing candles after REST sync"
+        return None
 
     def _flush_dirty(
         self,
@@ -181,7 +167,6 @@ class _BackgroundSyncManager:
 
         dirty_ivs_for_btc: set = set()
         dirty_syms: List[Tuple[str, str]] = list(dirty)
-        dirty.clear()
 
         for sym, iv in dirty_syms:
             entry = mem.get((sym, iv))
@@ -209,11 +194,12 @@ class _BackgroundSyncManager:
                 den_res = mem.get(("BTCUSDT", iv))
                 if num_res and den_res and num_res.get("candles") and den_res.get("candles"):
                     ratio_res = _compute_ratio_result(num_res, den_res)
-                    _atomic_write_json(
-                        _ratio_cache_file_path(cache_dir, market, sym, "BTCUSDT", iv),
-                        ratio_res,
-                    )
+                    ratio_path = _ratio_cache_file_path(cache_dir, market, sym, "BTCUSDT", iv)
+                    with _stage_json_write(ratio_path, ratio_res) as staged:
+                        with self._ratio_write_lock:
+                            _publish_staged_json(staged, ratio_path)
 
+        dirty.difference_update(dirty_syms)
         with self._lock:
             self.cycles += 1
             self.last_sync_utc = ms_to_iso(now_ms)
@@ -284,110 +270,199 @@ class _BackgroundSyncManager:
                 "count": candle_count,
             }
         self._emit_ws_event()
+        if self._on_live_tick is not None:
+            self._on_live_tick(market, sym, iv, candle["close"], now_ms)
         return bool(candle["is_closed"])
 
     def _loop(self) -> None:
+        try:
+            self._run_connections()
+        finally:
+            with self._lock:
+                self.running = False
+                self.connected = False
+                self.connected_since = None
+                self._cache_repairs.clear()
+
+    @staticmethod
+    def _stream_config(params: Dict[str, Any]) -> Tuple[Any, ...]:
+        return (
+            params["market"].strip().lower(),
+            tuple(dict.fromkeys(normalize_symbol(s) for s in params["symbols"])),
+            tuple(dict.fromkeys(normalize_interval(iv) for iv in params["intervals"])),
+            params["cache_dir"],
+            params["cache_limit"],
+            params["cache_ratio"],
+            params["proxy"],
+        )
+
+    def _run_connections(self) -> None:
         backoff = 2.0
-        while not self._stop_event.is_set():
-            params = self._get_sync_params()
-            raw_syms = list(params["symbols"])
-            if not raw_syms:
+        next_cache_check = 0.0
+        active_config = None
+        repair_cancel = threading.Event()
+        repairs: SimpleQueue[CacheRepairResult] = SimpleQueue()
+        repair_errors: Dict[Tuple[str, str], str] = {}
+        saved_on_flush: set[str] = set()
+        mem: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        dirty: set = set()
+
+        def flush_cache(params: Dict[str, Any]) -> None:
+            self._flush_dirty(dirty, mem, params)
+            if saved_on_flush:
                 with self._lock:
-                    self.connected = False
-                    self.connected_since = None
-                self._stop_event.wait(timeout=1.0)
-                continue
+                    self._cache_repairs.difference_update(saved_on_flush)
+                saved_on_flush.clear()
 
-            target_symbols: List[str] = []
-            for s in raw_syms:
-                ns = normalize_symbol(s)
-                if ns not in target_symbols:
-                    target_symbols.append(ns)
-            intervals = [normalize_interval(iv) for iv in params["intervals"]]
-            streams = [f"{sym.lower()}@kline_{iv}" for sym in target_symbols for iv in intervals]
-            config_sig = (params["market"], tuple(target_symbols), tuple(intervals), params["proxy"])
+        def service_cache(params: Dict[str, Any], pairs: List[Tuple[str, str]], connected: bool) -> bool:
+            nonlocal next_cache_check
+            if self._stop_event.is_set():
+                return False
+            market = params["market"].strip().lower()
+            completed = []
 
-            ws: Optional[_MiniWebSocket] = None
-            dirty: set = set()
-            mem: Dict[Tuple[str, str], Dict[str, Any]] = {}
-            try:
-                market_key = str(params["market"]).strip().lower()
-                ws = self._connect_ws(market_key, streams, params["timeout"], params["proxy"])
-                with self._lock:
-                    self.connected = True
-                    self.connected_since = time.monotonic()
-                    self.last_error = None
-                self._emit_ws_event()
-                backoff = 2.0
-                cache_limit = int(params["cache_limit"])
-
-                mem = self._seed_and_load(params, target_symbols, intervals)
-                if self._stop_event.is_set():
+            # Apply only a few results between live messages. The socket thread
+            # owns both the in-memory candles and all writes to the cache.
+            processed = 0
+            while not connected or processed < 4:
+                try:
+                    repair = repairs.get_nowait()
+                except Empty:
                     break
+                error = self._merge_cache_repair(repair, mem, dirty, params["cache_limit"])
+                if error:
+                    repair_errors[repair.key] = error
+                else:
+                    repair_errors.pop(repair.key, None)
+                    sym, iv = repair.key
+                    key = f"{market}:{sym}:{iv}"
+                    if repair.repaired is not None:
+                        saved_on_flush.add(key)
+                    else:
+                        completed.append(key)
+                processed += 1
 
-                while True:
-                    buffered_msg = ws.recv_text(timeout=0.05)
-                    if buffered_msg is None:
-                        break
-                    self._apply_ws_message(buffered_msg, market_key, mem, dirty, cache_limit)
-                if dirty:
-                    self._flush_dirty(dirty, mem, params)
+            if processed:
+                with self._lock:
+                    self._cache_repairs.difference_update(completed)
+                    if repair_errors:
+                        (sym, iv), error = next(iter(repair_errors.items()))
+                        self.last_error = f"Cache {sym} {iv}: {error}"
+                    elif self.last_error and self.last_error.startswith("Cache "):
+                        self.last_error = None
 
-                last_flush = time.monotonic()
-                last_rx = time.monotonic()
+            now = time.monotonic()
+            if (
+                now >= next_cache_check
+                and not (self._repair_thread and self._repair_thread.is_alive())
+                and repairs.empty() and not saved_on_flush
+            ):
+                cancel = repair_cancel
 
-                while not self._stop_event.is_set():
-                    cur_params = self._get_sync_params()
-                    cur_syms: List[str] = []
-                    for s in cur_params["symbols"]:
-                        ns = normalize_symbol(s)
-                        if ns not in cur_syms:
-                            cur_syms.append(ns)
-                    cur_ivs = [normalize_interval(iv) for iv in cur_params["intervals"]]
-                    cur_sig = (cur_params["market"], tuple(cur_syms), tuple(cur_ivs), cur_params["proxy"])
-                    if cur_sig != config_sig:
-                        self._flush_dirty(dirty, mem, cur_params)
-                        break
+                def publish_pending(pending: List[Tuple[str, str]]) -> None:
+                    with self._lock:
+                        if not cancel.is_set() and not self._stop_event.is_set():
+                            self._cache_repairs = {f"{market}:{sym}:{iv}" for sym, iv in pending}
+                    self._emit_ws_event()
 
-                    msg = ws.recv_text(timeout=1.0)
-                    closed_candle = False
-                    if msg is not None:
-                        last_rx = time.monotonic()
-                        closed_candle = self._apply_ws_message(msg, market_key, mem, dirty, cache_limit)
-                    elif (time.monotonic() - last_rx) >= 25.0:
-                        ws._send_frame(0x9, b"keepalive")
-                        last_rx = time.monotonic()
+                self._repair_thread = threading.Thread(
+                    target=repair_cached_series,
+                    args=(params, pairs, cancel, self._stop_event, repairs, publish_pending, self._ratio_write_lock),
+                    daemon=True,
+                    name="ohlcv-cache-repair",
+                )
+                self._repair_thread.start()
+                next_cache_check = now + _CACHE_CHECK_INTERVAL_SEC
+                return True
+            return False
 
-                    now_m = time.monotonic()
-                    if dirty and (closed_candle or (now_m - last_flush) >= 2.0):
-                        self._flush_dirty(dirty, mem, cur_params)
-                        last_flush = now_m
+        try:
+            while not self._stop_event.is_set():
+                params = self._get_sync_params()
+                config = self._stream_config(params)
+                market, symbols, intervals = config[:3]
+                pairs = [(sym, iv) for sym in symbols for iv in intervals]
+                if config != active_config:
+                    repair_cancel.set()
+                    with self._lock:
+                        self._cache_repairs.clear()
+                    repair_cancel = threading.Event()
+                    repairs = SimpleQueue()
+                    repair_errors.clear()
+                    saved_on_flush.clear()
+                    mem.clear()
+                    dirty.clear()
+                    for sym, iv in pairs:
+                        cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=params["cache_dir"])
+                        if cached and cached["candles"]:
+                            mem[(sym, iv)] = cached
+                    next_cache_check = 0.0
+                    active_config = config
 
-            except Exception as exc:
-                if not self._stop_event.is_set():
+                if not pairs:
+                    self._stop_event.wait(timeout=1.0)
+                    continue
+
+                started_repair = service_cache(params, pairs, connected=False)
+                ws: Optional[_MiniWebSocket] = None
+                try:
+                    flush_cache(params)
+                    streams = [f"{sym.lower()}@kline_{iv}" for sym, iv in pairs]
+                    ws = self._connect_ws(market, streams, params["timeout"], params["proxy"])
+                    with self._lock:
+                        self.connected = True
+                        self.connected_since = time.monotonic()
+                        self.last_error = None
+                    self._emit_ws_event()
+                    backoff = 2.0
+                    if not started_repair and not (self._repair_thread and self._repair_thread.is_alive()):
+                        next_cache_check = 0.0
+                    last_flush = last_rx = time.monotonic()
+
+                    while not self._stop_event.is_set():
+                        cur_params = self._get_sync_params()
+                        if self._stream_config(cur_params) != config:
+                            break
+
+                        msg = ws.recv_text(timeout=1.0)
+                        closed_candle = False
+                        if msg is not None:
+                            last_rx = time.monotonic()
+                            closed_candle = self._apply_ws_message(msg, market, mem, dirty, params["cache_limit"])
+                        elif (time.monotonic() - last_rx) >= 25.0:
+                            ws._send_frame(0x9, b"keepalive")
+                            last_rx = time.monotonic()
+
+                        service_cache(cur_params, pairs, connected=True)
+                        now_m = time.monotonic()
+                        if dirty and (closed_candle or (now_m - last_flush) >= 2.0):
+                            flush_cache(cur_params)
+                            last_flush = now_m
+
+                except Exception as exc:
+                    if not self._stop_event.is_set():
+                        with self._lock:
+                            self.connected = False
+                            self.connected_since = None
+                            self.last_error = f"WS: {exc}"
+                        self._emit_ws_event()
+                        self._stop_event.wait(timeout=backoff)
+                        backoff = min(15.0, backoff * 1.5)
+                finally:
+                    if dirty:
+                        try:
+                            flush_cache(params)
+                        except Exception:
+                            pass
+                    if ws is not None:
+                        ws.close()
                     with self._lock:
                         self.connected = False
                         self.connected_since = None
-                        self.last_error = f"WS: {exc}"
-                    self._emit_ws_event()
-                    self._stop_event.wait(timeout=backoff)
-                    backoff = min(15.0, backoff * 1.5)
-            finally:
-                if dirty:
-                    try:
-                        self._flush_dirty(dirty, mem, self._get_sync_params())
-                    except Exception:
-                        pass
-                if ws is not None:
-                    ws.close()
-                with self._lock:
-                    self.connected = False
-                    self.connected_since = None
-
-        with self._lock:
-            self.running = False
-            self.connected = False
-            self.connected_since = None
+        finally:
+            # An in-flight HTTP request may finish after shutdown, but its
+            # worker cannot publish another result or change a cache file.
+            repair_cancel.set()
 
     def status_dict(self) -> Dict[str, Any]:
         with self._lock:
@@ -402,4 +477,5 @@ class _BackgroundSyncManager:
                 "messages": self.messages,
                 "last_sync_utc": self.last_sync_utc,
                 "last_error": self.last_error,
+                "cache_repairs": sorted(self._cache_repairs),
             }

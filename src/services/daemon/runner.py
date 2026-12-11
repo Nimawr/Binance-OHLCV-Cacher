@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
+import socket
 import sys
 import time
 from pathlib import Path
@@ -15,6 +17,7 @@ from core.config import DEFAULT_CACHE_DIR, DEFAULT_CACHE_LIMIT, ms_to_iso
 from network.websocket import _BackgroundSyncManager
 from services.api import _LocalApiServerManager
 from services.mcp.server import DEFAULT_MCP_PORT, _McpServerManager
+from .live import watchlist_port
 from .state import (
     _is_pid_alive,
     daemon_pid_path,
@@ -84,7 +87,20 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
-    bg = _BackgroundSyncManager(_get_params)
+    live_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    live_socket.setblocking(False)
+    live_port = watchlist_port(cache_dir)
+
+    def _publish_tick(market: str, symbol: str, interval: str, close: float, updated_at_ms: int) -> None:
+        port = live_port
+        if port is not None:
+            payload = json.dumps([f"{market}:{symbol}:{interval}", close, updated_at_ms], separators=(",", ":"))
+            try:
+                live_socket.sendto(payload.encode(), ("127.0.0.1", port))
+            except OSError:
+                pass
+
+    bg = _BackgroundSyncManager(_get_params, on_live_tick=_publish_tick)
     api_mgr = _LocalApiServerManager(_get_params, get_bg=lambda: bg)
     mcp_mgr = _McpServerManager(_get_params)
     params = _get_params()
@@ -107,6 +123,7 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
     last_err: Optional[str] = None
     try:
         while not stop_requested:
+            live_port = watchlist_port(cache_dir)
             cur_params = _get_params()
             if not cur_params.get("daemon_mode", False):
                 t_pid_file = tui_pid_path(cache_dir)
@@ -182,6 +199,7 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
         mcp_mgr.stop()
         api_mgr.stop()
         bg.stop()
+        live_socket.close()
         for fpath in (pid_file, status_file):
             try:
                 if fpath.is_file():
