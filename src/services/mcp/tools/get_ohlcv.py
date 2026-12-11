@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.cache import read_cached_ohlcv
 from core.cache.storage import _result_with_candles
 from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol, parse_time_to_ms
 from core.formatters import compact_ohlcv_payload
 from ._common import (
-    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_cached_pair, resolve_closed_only, resolve_market,
+    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_series, read_cached_pair, resolve_closed_only, resolve_market,
 )
 
 DEFAULT_LIMIT = 100
@@ -164,7 +163,6 @@ def run(
     proxy: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute the get_ohlcv MCP tool from local cache."""
-    del timeout, proxy
     symbol = str(args.get("symbol") or "").strip()
     if not symbol:
         raise ValueError("'symbol' is required.")
@@ -184,11 +182,13 @@ def run(
     timeframes_out: Dict[str, Any] = {}
     for iv, lim in tf_requests:
         if not btcpair:
-            usdt_res = read_cached_ohlcv(
+            usdt_res = read_analysis_series(
                 symbol=norm_sym,
                 interval=iv,
                 market=market,
                 cache_dir=cache_dir,
+                timeout=timeout,
+                proxy=proxy,
             )
             timeframes_out[iv] = _format_entry(
                 usdt_res,
@@ -206,6 +206,8 @@ def run(
             market=market,
             limit=None,
             cache_dir=cache_dir,
+            timeout=timeout,
+            proxy=proxy,
         )
         usdt_entry = _format_entry(
             pair["coin_usdt"],

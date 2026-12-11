@@ -443,6 +443,7 @@ def _render_candlestick_canvas(
     fibs: Optional[Sequence[Dict[str, Any]]] = None,
     boxes: Optional[Sequence[Dict[str, Any]]] = None,
     right_offset: Optional[int] = None,
+    gap_before: Sequence[int] = (),
 ) -> _Canvas:
     """Render a TradingView-style dark-mode candlestick chart into a _Canvas."""
     if not candles:
@@ -572,6 +573,10 @@ def _render_candlestick_canvas(
             canvas.draw_text(lx, usable_h + 10, lbl, TEXT_AXIS, scale=2)
             last_label_right = lx + tw
             prev_day = day_key
+
+    for idx in gap_before:
+        cx = plot_x0 + idx * slot_w
+        canvas.draw_dashed_line_aa(cx, main_y0, cx, usable_h, TEXT_AXIS, dash=4.0, gap=4.0)
 
     # Horizontal grid + right price axis ticks (main pane)
     ticks = _nice_price_ticks(p_min, p_max, target_ticks=max(4, price_h // 72))

@@ -22,7 +22,7 @@ from core.config import (
     normalize_interval,
     normalize_symbol,
 )
-from core.cache.storage import _publish_staged_json, _stage_json_write
+from core.cache.storage import _candle_write_lock, _publish_staged_json, _stage_json_write
 from network.rest import _build_meta, _compute_ratio_result
 from .cache_repair import CacheRepairResult, repair_cached_series
 from .client import _MiniWebSocket
@@ -172,10 +172,26 @@ class _BackgroundSyncManager:
             entry = mem.get((sym, iv))
             if not entry or not entry.get("candles"):
                 continue
-            candles = entry["candles"]
-            endpoint = entry.get("meta", {}).get("endpoint", f"wss://{market}")
-            entry["meta"] = _build_meta(candles, market, endpoint, sym, iv, now_ms)
-            _atomic_write_json(_cache_file_path(cache_dir, market, sym, iv), entry)
+            path = _cache_file_path(cache_dir, market, sym, iv)
+            with _candle_write_lock(path):
+                candles = entry["candles"]
+                on_disk = read_cached_ohlcv(sym, iv, market=market, cache_dir=cache_dir)
+                if on_disk:
+                    # An MCP request may have filled a gap since this process last read the file.
+                    merged = {c["timestamp"]: c for c in candles}
+                    for candle in on_disk["candles"]:
+                        ts = candle["timestamp"]
+                        if ts >= candles[0]["timestamp"]:
+                            live = merged.get(ts)
+                            if live is None or (candle.get("is_closed") and not live.get("is_closed")):
+                                merged[ts] = candle
+                    candles = [merged[ts] for ts in sorted(merged)]
+                    if params["cache_limit"] > 0:
+                        candles = candles[-params["cache_limit"]:]
+                    entry["candles"] = candles
+                endpoint = entry.get("meta", {}).get("endpoint", f"wss://{market}")
+                entry["meta"] = _build_meta(candles, market, endpoint, sym, iv, now_ms)
+                _atomic_write_json(path, entry)
             if sym == "BTCUSDT":
                 dirty_ivs_for_btc.add(iv)
 

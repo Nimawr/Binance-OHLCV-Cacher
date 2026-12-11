@@ -64,6 +64,23 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
         _publish_staged_json(tmp_path, path)
 
 
+@contextmanager
+def _candle_write_lock(path: Path) -> Iterator[None]:
+    """Serialize read/merge/write transactions across cache writers."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(f".{path.name}.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def _publish_staged_json(staged: Path, path: Path) -> None:
     if path.name == "1m.json":
         # On a case-insensitive volume, a legacy monthly file can occupy the

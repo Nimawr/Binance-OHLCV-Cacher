@@ -22,6 +22,7 @@ from .gaps import _backfill_gaps_for_candles, detect_candle_gaps
 from .storage import (
     _atomic_write_json,
     _cache_file_path,
+    _candle_write_lock,
     _ratio_cache_file_path,
     _slice_result,
     read_cached_ohlcv,
@@ -77,8 +78,61 @@ def sync_ohlcv_to_cache(
         existing, norm_symbol, norm_interval, market_key, cache_limit, max_age_sec, timeout, proxy,
     )
     if status != "fresh_cache":
-        _atomic_write_json(path, result)
+        with _candle_write_lock(path):
+            latest = read_cached_ohlcv(norm_symbol, norm_interval, market=market_key, cache_dir=cache_dir)
+            if latest and latest != existing:
+                baseline = {c["timestamp"]: c for c in (existing or {"candles": []})["candles"]}
+                merged = {c["timestamp"]: c for c in result["candles"]}
+                for candle in latest["candles"]:
+                    ts = candle["timestamp"]
+                    if candle != baseline.get(ts) and (candle.get("is_closed") or not merged.get(ts, {}).get("is_closed")):
+                        merged[ts] = candle
+                candles = [merged[ts] for ts in sorted(merged)]
+                if cache_limit > 0:
+                    candles = candles[-cache_limit:]
+                result = _build_repaired_result(result, candles, norm_symbol, norm_interval, market_key)
+            _atomic_write_json(path, result)
     return result, status
+
+
+def _build_repaired_result(
+    data: Dict[str, Any], candles: List[Dict[str, Any]], symbol: str, interval: str, market: str,
+) -> Dict[str, Any]:
+    meta = _build_meta(candles, market, data["meta"].get("endpoint", "cache"), symbol, interval, int(time.time() * 1000))
+    return {"meta": {**data["meta"], **meta}, "candles": candles}
+
+
+def repair_cached_ohlcv(
+    data: Dict[str, Any], symbol: str, interval: str, market: str, cache_dir: str,
+    timeout: int, proxy: Optional[str],
+) -> Dict[str, Any]:
+    """Fetch internal gaps and publish only candles still missing from the current cache."""
+    cached = {int(c["timestamp"]): c for c in data["candles"]}
+    repaired = cached.copy()
+    if not _backfill_gaps_for_candles(repaired, symbol, interval, market, timeout=timeout, proxy=proxy):
+        return data
+    fetched = {ts: candle for ts, candle in repaired.items() if ts not in cached}
+    path = _cache_file_path(cache_dir, market, symbol, interval)
+    with _candle_write_lock(path):
+        current = read_cached_ohlcv(symbol, interval, market=market, cache_dir=cache_dir)
+        if not current or not current["candles"]:
+            return data
+        present = {int(c["timestamp"]): c for c in current["candles"]}
+        first, last = min(present), max(present)
+        additions = {ts: c for ts, c in fetched.items() if first < ts < last and ts not in present}
+        if not additions:
+            return current
+        present.update(additions)
+        candles = [present[ts] for ts in sorted(present)]
+        updated = _build_repaired_result(current, candles, symbol, interval, market)
+        # A historical repair does not make the newest candle any fresher.
+        for key in ("fetched_at_ms", "fetched_at_utc"):
+            if key in current["meta"]:
+                updated["meta"][key] = current["meta"][key]
+            else:
+                updated["meta"].pop(key, None)
+        _atomic_write_json(path, updated)
+        return updated
 
 
 def _prepare_ohlcv_sync(

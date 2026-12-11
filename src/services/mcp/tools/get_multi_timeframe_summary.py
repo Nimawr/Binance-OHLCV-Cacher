@@ -4,20 +4,17 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from core.cache import read_cached_ohlcv
 from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, _interval_to_ms, normalize_interval, normalize_symbol
 from services.indicators import compute_custom_indicators, compute_indicators, parse_indicator_spec
 from ._common import (
-    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_cached_pair, resolve_closed_only, resolve_market,
+    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_series, read_cached_pair, resolve_closed_only, resolve_market,
 )
-
-SUMMARY_CANDLE_LIMIT = 300
 
 TOOL_SPEC: Dict[str, Any] = {
     "name": "ohlcv_get_summary",
     "description": (
         "Summarize latest price, period change %, and technical indicators (RSI, EMA, SMA, MACD, ATR) "
-        "from local cache across multiple timeframes in a single call. Supports filtering or customizing "
+        "from the available cached history across multiple timeframes in a single call. Supports filtering or customizing "
         "indicator periods via 'indicators', and optional coin/BTC via 'btcpair'."
     ),
     "inputSchema": {
@@ -68,19 +65,21 @@ def _summarize_candles(
 ) -> Dict[str, Any]:
     if not data or not data["candles"]:
         return {"status": "unavailable", "error": missing_msg}
-    candles = candle_window(data, SUMMARY_CANDLE_LIMIT, closed_only)
+    candles = candle_window(data, len(data["candles"]), closed_only)
     quality = candle_quality(data, candles, interval)
     if closed_only and not candles:
         return {"status": "no_closed_candles", "candle_count": 0, "data_quality": quality}
+    indicator_count = quality["contiguous_tail_count"]
+    indicator_candles = candles[-indicator_count:]
     indicators = (
-        compute_indicators(candles)
+        compute_indicators(indicator_candles)
         if indicators_spec is None
-        else compute_custom_indicators(candles, spec=indicators_spec, history=1)
+        else compute_custom_indicators(indicator_candles, spec=indicators_spec, history=1)
     )
     latest = candles[-1] if candles else None
     first = candles[0] if candles else None
     change_pct = None
-    if first and latest and float(first["open"]) > 0:
+    if quality["status"] == "continuous" and first and latest and float(first["open"]) > 0:
         change_pct = round(
             (float(latest["close"]) - float(first["open"])) / float(first["open"]) * 100.0,
             4,
@@ -89,6 +88,7 @@ def _summarize_candles(
     return {
         "status": "ok",
         "candle_count": len(candles),
+        "indicator_candle_count": indicator_count,
         "latest_close": float(latest["close"]) if latest else None,
         "latest_time_utc": latest_time,
         "window_change_pct": change_pct,
@@ -101,11 +101,10 @@ def run(
     args: Dict[str, Any],
     *,
     cache_dir: str = DEFAULT_CACHE_DIR,
-    timeout: int = 15,
+    timeout: Optional[int] = 15,
     proxy: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute the get_multi_timeframe_summary MCP tool from local cache."""
-    del timeout, proxy
     symbol = str(args.get("symbol") or "").strip()
     if not symbol:
         raise ValueError("'symbol' is required.")
@@ -119,7 +118,6 @@ def run(
     norm_sym = normalize_symbol(symbol)
     btcpair = bool(args.get("btcpair", False))
     closed_only = resolve_closed_only(args)
-    read_limit = None if closed_only else SUMMARY_CANDLE_LIMIT
     raw_intervals = args.get("intervals")
     if raw_intervals is not None and not isinstance(raw_intervals, list):
         raise ValueError("'intervals' must be an array of timeframes.")
@@ -137,12 +135,13 @@ def run(
     timeframes: Dict[str, Any] = {}
     for iv in intervals:
         if not btcpair:
-            usdt_res = read_cached_ohlcv(
+            usdt_res = read_analysis_series(
                 symbol=norm_sym,
                 interval=iv,
                 market=market,
                 cache_dir=cache_dir,
-                limit=read_limit,
+                timeout=timeout,
+                proxy=proxy,
             )
             if automatic and (not usdt_res or not usdt_res["candles"]):
                 continue
@@ -159,8 +158,10 @@ def run(
             symbol=norm_sym,
             interval=iv,
             market=market,
-            limit=read_limit,
+            limit=None,
             cache_dir=cache_dir,
+            timeout=timeout,
+            proxy=proxy,
         )
         if automatic and not any(data and data["candles"] for data in pair.values()):
             continue

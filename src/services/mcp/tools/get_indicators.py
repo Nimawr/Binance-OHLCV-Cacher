@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from core.cache import read_cached_ohlcv
 from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
 from services.indicators import compute_custom_indicators, parse_indicator_spec
 from ._common import (
-    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_cached_pair, resolve_closed_only, resolve_market,
+    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_series, read_cached_pair, resolve_closed_only, resolve_market,
 )
 
 DEFAULT_HISTORY = 1
@@ -81,14 +80,17 @@ def _compute_entry(
     quality = candle_quality(data, candles, interval)
     if closed_only and not candles:
         return {"status": "no_closed_candles", "candle_count": 0, "data_quality": quality}
+    indicator_count = quality["contiguous_tail_count"]
+    indicator_candles = candles[-indicator_count:] if indicator_count else []
     latest = candles[-1] if candles else None
     latest_time = (latest.get("datetime_utc") or latest.get("open_time_utc")) if latest else None
     return {
         "status": "ok",
         "candle_count": len(candles),
+        "indicator_candle_count": indicator_count,
         "latest_close": float(latest["close"]) if latest else None,
         "latest_time_utc": latest_time,
-        "indicators": compute_custom_indicators(candles, spec=spec, history=history),
+        "indicators": compute_custom_indicators(indicator_candles, spec=spec, history=history),
         "data_quality": quality,
     }
 
@@ -107,11 +109,10 @@ def run(
     args: Dict[str, Any],
     *,
     cache_dir: str = DEFAULT_CACHE_DIR,
-    timeout: int = 15,
+    timeout: Optional[int] = 15,
     proxy: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute the get_indicators MCP tool from local cache."""
-    del timeout, proxy
     symbol = str(args.get("symbol") or "").strip()
     if not symbol:
         raise ValueError("'symbol' is required.")
@@ -134,11 +135,13 @@ def run(
     interval = normalize_interval(str(args.get("interval") or default_iv).strip())
 
     if not btcpair:
-        usdt_res = read_cached_ohlcv(
+        usdt_res = read_analysis_series(
             symbol=norm_sym,
             interval=interval,
             market=market,
             cache_dir=cache_dir,
+            timeout=timeout,
+            proxy=proxy,
             limit=None if closed_only else read_limit,
         )
         entry = _compute_entry(
@@ -166,6 +169,8 @@ def run(
         market=market,
         limit=None if closed_only else read_limit,
         cache_dir=cache_dir,
+        timeout=timeout,
+        proxy=proxy,
     )
     usdt_entry = _compute_entry(
         pair["coin_usdt"],

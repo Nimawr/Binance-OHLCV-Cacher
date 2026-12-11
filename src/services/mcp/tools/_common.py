@@ -14,6 +14,8 @@ from core.cache import (
     sync_ratio_to_cache,
 )
 from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+from core.cache.storage import _slice_result
+from core.cache.sync import repair_cached_ohlcv
 
 VALID_MARKETS = ("futures", "spot")
 CLOSED_ONLY_PROPERTY = {
@@ -51,6 +53,10 @@ def candle_quality(data: Dict[str, Any], candles: List[Dict[str, Any]], interval
         "status": "gapped" if gaps else ("continuous" if candles else "empty"),
         "fetched_at_utc": data["meta"].get("fetched_at_utc"),
         "missing_candle_count": sum(count for _, _, count in gaps),
+        "gaps": [
+            {"start_time_ms": start, "end_time_ms": end, "missing_count": count}
+            for start, end, count in gaps
+        ],
         "contiguous_tail_count": tail_count,
         "latest_candle_closed": candles[-1].get("is_closed") if candles else None,
     }
@@ -77,16 +83,20 @@ def read_cached_pair(
     market: str,
     limit: Optional[int],
     cache_dir: str = DEFAULT_CACHE_DIR,
+    timeout: Optional[int] = None,
+    proxy: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Read cached coin/USDT and coin/BTC candles without making network requests."""
+    """Read both pairs, optionally repairing the Binance source candles first."""
     norm_sym = normalize_symbol(symbol)
     norm_iv = normalize_interval(interval)
-    usdt_res: Optional[Dict[str, Any]] = read_cached_ohlcv(
+    usdt_res = read_analysis_series(
         symbol=norm_sym,
         interval=norm_iv,
         market=market,
         cache_dir=cache_dir,
         limit=limit,
+        timeout=timeout,
+        proxy=proxy,
     )
     if norm_sym == "BTCUSDT":
         btc_res: Optional[Dict[str, Any]] = None
@@ -99,20 +109,35 @@ def read_cached_pair(
             cache_dir=cache_dir,
             limit=limit,
         )
-        if btc_res is None and usdt_res and usdt_res["candles"]:
-            sync_ratio_to_cache(
-                numerator=norm_sym,
-                denominator="BTCUSDT",
-                interval=norm_iv,
-                market=market,
-                cache_dir=cache_dir,
-            )
-            btc_res = read_cached_ratio_ohlcv(
-                numerator=norm_sym,
-                denominator="BTCUSDT",
-                interval=norm_iv,
-                market=market,
-                cache_dir=cache_dir,
-                limit=limit,
-            )
+        rebuild = btc_res is None or (timeout is not None and (
+            not btc_res["candles"] or bool(detect_candle_gaps(btc_res["candles"], norm_iv))
+        ))
+        if rebuild and usdt_res and usdt_res["candles"]:
+            if timeout is not None:
+                read_analysis_series(
+                    symbol="BTCUSDT", interval=norm_iv, market=market, cache_dir=cache_dir,
+                    limit=limit, timeout=timeout, proxy=proxy,
+                )
+            try:
+                if sync_ratio_to_cache(norm_sym, "BTCUSDT", norm_iv, market, cache_dir):
+                    btc_res = read_cached_ratio_ohlcv(norm_sym, "BTCUSDT", norm_iv, market, cache_dir, limit)
+            except OSError:
+                # A cache write failure leaves the existing ratio available.
+                pass
     return {"coin_usdt": usdt_res, "coin_btc": btc_res}
+
+
+def read_analysis_series(
+    *, symbol: str, interval: str, market: str, cache_dir: str,
+    limit: Optional[int] = None, timeout: Optional[int] = None, proxy: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    if timeout is None:
+        return read_cached_ohlcv(symbol, interval, market=market, cache_dir=cache_dir, limit=limit)
+    result = read_cached_ohlcv(symbol, interval, market=market, cache_dir=cache_dir)
+    if result and detect_candle_gaps(result["candles"], interval):
+        try:
+            result = repair_cached_ohlcv(result, symbol, interval, market, cache_dir, timeout, proxy)
+        except OSError:
+            # The cached series can still be returned with its existing gap report.
+            pass
+    return _slice_result(result, limit) if result is not None and limit else result

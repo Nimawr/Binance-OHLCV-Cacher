@@ -20,7 +20,7 @@ Fetch cached OHLCV candlestick data for a Binance symbol across one or more time
 
 Both bounds are optional and accept ISO-8601 dates (`YYYY-MM-DD`), datetimes with optional offsets, or Unix timestamps in seconds or milliseconds. Dates and datetimes without a time zone use UTC. A date-only start begins at `00:00 UTC`, and a date-only end includes the entire UTC day.
 
-The bounds apply to candle opening times in all requested timeframes and pairs. The timeframe `limit` returns the most recent matching candles after time and closed-candle filtering. If a series is cached but has no candles in the requested range, the tool returns `empty_range` and an empty candle array. An absent series returns `cache_miss`. Range queries use the local cache.
+The bounds apply to candle opening times in all requested timeframes and pairs. The timeframe `limit` returns the most recent matching candles after time and closed-candle filtering. The server attempts to fill gaps within existing cached history with candles from Binance for the same market, symbol, and timeframe. The response reports any remaining gaps. A range with no matching cached candles returns `empty_range`. An absent series returns `cache_miss`.
 
 Each timeframe and pair reports `matched_count` after the date and closed-candle filters, before applying `limit`. `truncated` is `true` when `limit` cuts the number of candles returned.
 
@@ -37,6 +37,7 @@ Each available timeframe (and each pair when `btcpair` is enabled) includes `dat
 - `status` is `continuous`, `gapped`, or `empty`. The outer `status: "ok"` indicates a successful query.
 - `fetched_at_utc` is the last cache update time recorded in that series.
 - `missing_candle_count` counts missing candles between the first and last selected candles.
+- `gaps` lists missing ranges by their inclusive `start_time_ms` and `end_time_ms` candle opens and `missing_count`.
 - `contiguous_tail_count` counts consecutive candles from the end of the selected window back to its most recent gap.
 - `latest_candle_closed` describes the last selected candle.
 

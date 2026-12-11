@@ -2,6 +2,10 @@
 
 Get a multi-timeframe summary of latest close price, window percentage change, and technical indicators (`RSI`, `EMA`, `SMA`, `MACD`, `ATR`) in a single request.
 
+Each summary uses the available cached history for its pair and timeframe. `candle_count` reports the number of candles used.
+
+For a gapped window, `window_change_pct` is `null` and indicators use only the uninterrupted tail measured by `indicator_candle_count`.
+
 - **Base URL:** `http://127.0.0.1:8080`
 
 ## Query Parameters

@@ -18,6 +18,8 @@ Compute technical indicators (`EMA`, `SMA`, `MACD`, `RSI`, `ATR`, `atr_pct`) fro
 
 Each available pair reports [data quality](ohlcv_get.md#data-quality) for the full indicator input window. The `history` parameter controls how many indicator values are returned.
 
+The server attempts [cache gap repair](ohlcv_get.md#time-range) before computing indicators. If a gap remains, indicators use only the uninterrupted tail. `indicator_candle_count` reports its length. History stops at the gap and may contain fewer values than requested. Values with insufficient inputs are `null`.
+
 ## Request Example
 
 ```json

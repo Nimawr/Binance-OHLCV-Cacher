@@ -97,6 +97,7 @@ def _handle_summary(ctx: _LocalApiContext, qs: Dict[str, List[str]]) -> JsonResp
             "indicators": indicators_arg,
         },
         cache_dir=ctx.cache_dir,
+        timeout=None,
     )
     return HTTPStatus.OK, payload
 
@@ -123,6 +124,7 @@ def _handle_indicators(ctx: _LocalApiContext, qs: Dict[str, List[str]]) -> JsonR
             "indicators": ind_spec,
         },
         cache_dir=ctx.cache_dir,
+        timeout=None,
     )
     return HTTPStatus.OK, payload
 

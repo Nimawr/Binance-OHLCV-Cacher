@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
+from bisect import bisect_right
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from core.cache import read_cached_ohlcv, read_cached_ratio_ohlcv, sync_ratio_to_cache
 from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, normalize_interval, normalize_symbol, parse_time_to_ms
-from services.chart import SUB_PANE_HEIGHT, render_candlestick_png, render_grid_png, render_side_by_side_png
+from services.chart import SUB_PANE_HEIGHT, render_grid_png
 from services.indicators import compute_custom_indicators, parse_indicator_spec
-from ._common import load_state, resolve_market
+from ._common import CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_series, read_cached_pair, resolve_closed_only, resolve_market
 
 DEFAULT_LIMIT = 100
 DEFAULT_WIDTH = 1280
@@ -26,11 +26,13 @@ TOOL_SPEC: Dict[str, Any] = {
         "Render a clean dark-mode TradingView-style candlestick chart PNG from local cached OHLCV candles "
         "and return it as a native MCP image for visual technical analysis. Defaults to pure price action "
         "on the USDT pair (usdtpair=true, btcpair=false). Set usdtpair=false & btcpair=true for COIN/BTC only, "
-        "or usdtpair=true & btcpair=true for both side by side in one wide image."
+        "or usdtpair=true & btcpair=true for both side by side in one wide image. "
+        "Available panels are rendered and missing panels are reported in unavailable_panels."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
+            "closed_only": CLOSED_ONLY_PROPERTY,
             "symbol": {
                 "type": "string",
                 "description": "Trading pair or base asset (e.g. BTCUSDT, ETH, SOL).",
@@ -395,17 +397,8 @@ def _warmup_limit(parsed_spec: Optional[Dict[str, Any]], plot_limit: int) -> int
     return min(1000, max(plot_limit, plot_limit + max_period + 50))
 
 
-def _last_val(seq: Any) -> Any:
-    if not isinstance(seq, list):
-        return seq
-    for item in reversed(seq):
-        if item is not None:
-            return item
-    return None
-
-
 def _prepare_chart_panel(
-    all_candles: Sequence[Dict[str, Any]],
+    data: Dict[str, Any],
     *,
     display_symbol: str,
     interval: str,
@@ -419,13 +412,18 @@ def _prepare_chart_panel(
     right_offset: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], int]:
     """Build renderer kwargs and summary metadata for a single chart panel."""
-    plot_candles = list(all_candles[-limit:])
+    all_candles = data["candles"]
+    plot_candles = all_candles[-limit:]
     plot_n = len(plot_candles)
+    plot_quality = candle_quality(data, plot_candles, interval)
+    timestamps = [int(candle["timestamp"]) for candle in plot_candles]
+    gap_before = [bisect_right(timestamps, gap["end_time_ms"]) for gap in plot_quality["gaps"]]
 
     overlays: List[Dict[str, Any]] = []
     rsi_payload: Optional[Dict[str, Any]] = None
     macd_payload: Optional[Dict[str, Any]] = None
     latest_indicators: Dict[str, Any] = {}
+    indicator_count = 0
 
     if parsed_spec:
         comp_spec = {
@@ -436,31 +434,33 @@ def _prepare_chart_panel(
             "atr_pct": parsed_spec["atr_pct"],
             "macd": parsed_spec["macd"],
         }
-        computed = compute_custom_indicators(all_candles, spec=comp_spec, history=max(2, plot_n))
+        indicator_count = candle_quality(data, all_candles, interval)["contiguous_tail_count"]
+        computed = compute_custom_indicators(
+            all_candles[-indicator_count:], spec=comp_spec, history=max(2, plot_n),
+        )
 
         def _align(seq: Any) -> List[Optional[float]]:
-            if not isinstance(seq, list):
-                return [seq] * plot_n
-            return list(seq[-plot_n:])
+            values = seq[-plot_n:] if isinstance(seq, list) else []
+            return [None] * (plot_n - len(values)) + values
 
         for p in parsed_spec["ema"]:
             key = f"ema{p}"
             vals = _align(computed.get(key, []))
             overlays.append({"label": f"EMA {p}", "values": vals})
-            latest_indicators[key] = _last_val(vals)
+            latest_indicators[key] = vals[-1]
 
         for p in parsed_spec["sma"]:
             key = f"sma{p}"
             vals = _align(computed.get(key, []))
             overlays.append({"label": f"SMA {p}", "values": vals})
-            latest_indicators[key] = _last_val(vals)
+            latest_indicators[key] = vals[-1]
 
         if parsed_spec["rsi"]:
             rp = parsed_spec["rsi"][0]
             key = f"rsi{rp}"
             vals = _align(computed.get(key, []))
             rsi_payload = {"label": f"RSI {rp}", "values": vals}
-            latest_indicators[key] = _last_val(vals)
+            latest_indicators[key] = vals[-1]
 
         if parsed_spec["macd"]:
             mcfg = parsed_spec["macd"][0]
@@ -477,9 +477,9 @@ def _prepare_chart_panel(
                     "histogram": h_line,
                 }
                 latest_indicators["macd"] = {
-                    "macd": _last_val(m_line),
-                    "signal": _last_val(s_line),
-                    "histogram": _last_val(h_line),
+                    "macd": m_line[-1],
+                    "signal": s_line[-1],
+                    "histogram": h_line[-1],
                 }
 
     dr = drawings or {}
@@ -489,6 +489,7 @@ def _prepare_chart_panel(
         "interval": interval,
         "market": market,
         "width": width,
+        "gap_before": gap_before,
         "height": height,
         "overlays": overlays or None,
         "rsi_series": rsi_payload,
@@ -508,67 +509,17 @@ def _prepare_chart_panel(
     panel_meta: Dict[str, Any] = {
         "symbol": display_symbol,
         "candle_count": plot_n,
+        "data_quality": plot_quality,
         "latest_close": float(last["close"]),
         "period_high": max(float(c["high"]) for c in plot_candles),
         "period_low": min(float(c["low"]) for c in plot_candles),
         "latest_time_utc": last.get("datetime_utc") or last.get("open_time_utc"),
     }
+    if parsed_spec:
+        panel_meta["indicator_candle_count"] = indicator_count
     if latest_indicators:
         panel_meta["indicators"] = latest_indicators
     return render_kwargs, panel_meta, actual_height
-
-
-def _load_candles_for_pair(
-    *,
-    norm_sym: str,
-    interval: str,
-    market: str,
-    cache_dir: str,
-    read_limit: int,
-    btcpair_only: bool,
-) -> Tuple[List[Dict[str, Any]], str]:
-    if not btcpair_only:
-        cached = read_cached_ohlcv(
-            symbol=norm_sym,
-            interval=interval,
-            market=market,
-            cache_dir=cache_dir,
-            limit=read_limit,
-        )
-        if not cached or not cached.get("candles"):
-            raise ValueError(f"No cached candles for {norm_sym} {interval} ({market}).")
-        return cached["candles"], norm_sym
-
-    if norm_sym == "BTCUSDT":
-        raise ValueError("btcpair chart is not applicable for BTCUSDT itself.")
-    btc_display = f"{norm_sym[:-4] if norm_sym.endswith('USDT') else norm_sym}/BTC"
-    btc_cached = read_cached_ratio_ohlcv(
-        numerator=norm_sym,
-        denominator="BTCUSDT",
-        interval=interval,
-        market=market,
-        cache_dir=cache_dir,
-        limit=read_limit,
-    )
-    if btc_cached is None:
-        sync_ratio_to_cache(
-            numerator=norm_sym,
-            denominator="BTCUSDT",
-            interval=interval,
-            market=market,
-            cache_dir=cache_dir,
-        )
-        btc_cached = read_cached_ratio_ohlcv(
-            numerator=norm_sym,
-            denominator="BTCUSDT",
-            interval=interval,
-            market=market,
-            cache_dir=cache_dir,
-            limit=read_limit,
-        )
-    if not btc_cached or not btc_cached.get("candles"):
-        raise ValueError(f"No cached ratio candles for {btc_display} {interval} ({market}).")
-    return btc_cached["candles"], btc_display
 
 
 def run(
@@ -579,7 +530,6 @@ def run(
     proxy: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Render a candlestick PNG chart (single, side-by-side USDT|BTC, or multi-timeframe grid)."""
-    del timeout, proxy
     raw_symbol = str(args.get("symbol") or "").strip()
     if not raw_symbol:
         raise ValueError("'symbol' is required.")
@@ -609,6 +559,7 @@ def run(
     if not usdtpair and not btcpair:
         raise ValueError("At least one of 'usdtpair' or 'btcpair' must be true.")
     show_volume = bool(args.get("volume", False))
+    closed_only = resolve_closed_only(args)
 
     limit = max(10, min(300, int(args.get("limit", DEFAULT_LIMIT) or DEFAULT_LIMIT)))
     def_w = DEFAULT_MTF_WIDTH if is_mtf else DEFAULT_WIDTH
@@ -622,228 +573,118 @@ def run(
     right_offset = max(0, min(50, int(raw_offset))) if raw_offset is not None else None
     raw_drawings = args.get("drawings", args.get("drawtool"))
 
-    # Multi-timeframe grid mode (2-4 intervals)
-    if is_mtf:
-        grid_rows: List[List[Dict[str, Any]]] = []
-        tf_meta: Dict[str, Any] = {}
-        row_heights: List[int] = []
-
-        if usdtpair and btcpair:
-            for iv in mtf_intervals:
-                iv_spec = specs_by_iv.get(iv)
-                iv_read_limit = _warmup_limit(iv_spec, limit)
-                u_candles, u_sym = _load_candles_for_pair(
-                    norm_sym=norm_sym, interval=iv, market=market,
-                    cache_dir=cache_dir, read_limit=iv_read_limit, btcpair_only=False,
-                )
-                b_candles, b_sym = _load_candles_for_pair(
-                    norm_sym=norm_sym, interval=iv, market=market,
-                    cache_dir=cache_dir, read_limit=iv_read_limit, btcpair_only=True,
-                )
-                u_dr = _parse_drawings(
-                    _filter_drawings_for_panel(raw_drawings, interval=iv, pair="usdt", both_pairs=True),
-                    u_candles[-limit:],
-                )
-                b_dr = _parse_drawings(
-                    _filter_drawings_for_panel(raw_drawings, interval=iv, pair="btc", both_pairs=True),
-                    b_candles[-limit:],
-                )
-                u_kw, u_m, u_h = _prepare_chart_panel(
-                    u_candles, display_symbol=u_sym, interval=iv, market=market,
-                    limit=limit, width=width, height=height,
-                    parsed_spec=iv_spec, show_volume=show_volume,
-                    drawings=u_dr, right_offset=right_offset,
-                )
-                b_kw, b_m, b_h = _prepare_chart_panel(
-                    b_candles, display_symbol=b_sym, interval=iv, market=market,
-                    limit=limit, width=width, height=height,
-                    parsed_spec=iv_spec, show_volume=show_volume,
-                    drawings=b_dr, right_offset=right_offset,
-                )
-                grid_rows.append([u_kw, b_kw])
-                row_heights.append(max(u_h, b_h))
-                tf_meta[iv] = {"coin_usdt": u_m, "coin_btc": b_m}
-            total_width = width * 2 + SIDE_BY_SIDE_DIVIDER
+    both_pairs = usdtpair and btcpair
+    pairs = ["usdt", "btc"] if both_pairs else ["usdt" if usdtpair else "btc"]
+    unavailable: List[Dict[str, str]] = []
+    available: Dict[str, List[Tuple[str, Dict[str, Any], str]]] = {}
+    for iv in target_ivs:
+        read_limit = _warmup_limit(specs_by_iv.get(iv), limit)
+        read_options = {
+            "symbol": norm_sym, "interval": iv, "market": market, "cache_dir": cache_dir,
+            "limit": None if closed_only else read_limit, "timeout": timeout, "proxy": proxy,
+        }
+        if btcpair and norm_sym != "BTCUSDT":
+            series = read_cached_pair(**read_options)
+        elif usdtpair:
+            series = {"coin_usdt": read_analysis_series(**read_options)}
         else:
-            panels: List[Tuple[str, Dict[str, Any], Dict[str, Any], int]] = []
-            active_pair = "usdt" if usdtpair else "btc"
-            for idx_iv, iv in enumerate(mtf_intervals):
-                iv_spec = specs_by_iv.get(iv)
-                iv_read_limit = _warmup_limit(iv_spec, limit)
-                candles, disp_sym = _load_candles_for_pair(
-                    norm_sym=norm_sym, interval=iv, market=market,
-                    cache_dir=cache_dir, read_limit=iv_read_limit, btcpair_only=not usdtpair,
-                )
-                # For 3 timeframes, span the 3rd panel full width on the bottom row
-                p_w = (width * 2 + SIDE_BY_SIDE_DIVIDER) if (len(mtf_intervals) == 3 and idx_iv == 2) else width
-                p_dr = _parse_drawings(
-                    _filter_drawings_for_panel(raw_drawings, interval=iv, pair=active_pair, both_pairs=False),
-                    candles[-limit:],
-                )
-                p_kw, p_m, p_h = _prepare_chart_panel(
-                    candles, display_symbol=disp_sym, interval=iv, market=market,
-                    limit=limit, width=p_w, height=height,
-                    parsed_spec=iv_spec, show_volume=show_volume,
-                    drawings=p_dr, right_offset=right_offset,
-                )
-                panels.append((iv, p_kw, p_m, p_h))
-                tf_meta[iv] = p_m
+            series = {}
+        for pair in pairs:
+            if pair == "btc" and norm_sym == "BTCUSDT":
+                unavailable.append({
+                    "interval": iv, "pair": pair, "status": "not_applicable",
+                    "reason": "A BTC ratio chart is not applicable to BTCUSDT.",
+                })
+                continue
+            data = series.get(f"coin_{pair}")
+            display_symbol = norm_sym if pair == "usdt" else f"{norm_sym.removesuffix('USDT')}/BTC"
+            if not data or not data["candles"]:
+                unavailable.append({
+                    "interval": iv, "pair": pair, "status": "cache_miss",
+                    "reason": f"No cached candles for {display_symbol} {iv} ({market}).",
+                })
+                continue
+            if closed_only:
+                candles = candle_window(data, read_limit, closed_only=True)
+                if not candles:
+                    unavailable.append({
+                        "interval": iv, "pair": pair, "status": "no_closed_candles",
+                        "reason": f"No closed cached candles for {display_symbol} {iv} ({market}).",
+                    })
+                    continue
+                data = {**data, "candles": candles}
+            available.setdefault(iv, []).append((pair, data, display_symbol))
 
-            if len(panels) == 2:
-                grid_rows = [[panels[0][1], panels[1][1]]]
-                row_heights = [max(panels[0][3], panels[1][3])]
-            elif len(panels) == 3:
-                grid_rows = [[panels[0][1], panels[1][1]], [panels[2][1]]]
-                row_heights = [max(panels[0][3], panels[1][3]), panels[2][3]]
-            else:
-                grid_rows = [[panels[0][1], panels[1][1]], [panels[2][1], panels[3][1]]]
-                row_heights = [max(panels[0][3], panels[1][3]), max(panels[2][3], panels[3][3])]
-            total_width = width * 2 + SIDE_BY_SIDE_DIVIDER
-
-        png_bytes = render_grid_png(grid_rows, divider_width=SIDE_BY_SIDE_DIVIDER)
-        b64_data = base64.b64encode(png_bytes).decode("ascii")
-        total_height = sum(row_heights) + SIDE_BY_SIDE_DIVIDER * max(0, len(row_heights) - 1)
-        metadata: Dict[str, Any] = {
-            "symbol": norm_sym,
-            "intervals": mtf_intervals,
-            "market": market,
-            "usdtpair": usdtpair,
-            "btcpair": btcpair,
-            "layout": "grid",
-            "volume": show_volume,
-            "width": total_width,
-            "height": total_height,
-            "mime_type": "image/png",
-            "timeframes": tf_meta,
-        }
-        return {
-            **metadata,
-            "_mcp_content": [
-                {"type": "image", "data": b64_data, "mimeType": "image/png"},
-                {"type": "text", "text": json.dumps(metadata, ensure_ascii=False)},
-            ],
-        }
-
-    # Single-timeframe mode
-    parsed_spec = specs_by_iv.get(interval)
-    read_limit = _warmup_limit(parsed_spec, limit)
-    usdt_candles: Optional[List[Dict[str, Any]]] = None
-    btc_candles: Optional[List[Dict[str, Any]]] = None
-    btc_display = f"{norm_sym[:-4] if norm_sym.endswith('USDT') else norm_sym}/BTC"
-    if usdtpair:
-        usdt_candles, _ = _load_candles_for_pair(
-            norm_sym=norm_sym, interval=interval, market=market,
-            cache_dir=cache_dir, read_limit=read_limit, btcpair_only=False,
-        )
-    if btcpair:
-        btc_candles, btc_display = _load_candles_for_pair(
-            norm_sym=norm_sym, interval=interval, market=market,
-            cache_dir=cache_dir, read_limit=read_limit, btcpair_only=True,
-        )
-
-    # Single-panel mode (USDT only OR BTC only)
-    if usdtpair != btcpair:
-        target_candles = usdt_candles if usdtpair else btc_candles
-        assert target_candles is not None
-        display_sym = norm_sym if usdtpair else btc_display
-        active_pair = "usdt" if usdtpair else "btc"
-        parsed_drawings = _parse_drawings(
-            _filter_drawings_for_panel(raw_drawings, interval=interval, pair=active_pair, both_pairs=False),
-            target_candles[-limit:],
-        )
-        render_kwargs, panel_meta, actual_height = _prepare_chart_panel(
-            target_candles,
-            display_symbol=display_sym,
-            interval=interval,
-            market=market,
-            limit=limit,
-            width=width,
-            height=height,
-            parsed_spec=parsed_spec,
-            show_volume=show_volume,
-            drawings=parsed_drawings,
-            right_offset=right_offset,
-        )
-        png_bytes = render_candlestick_png(**render_kwargs)
-        b64_data = base64.b64encode(png_bytes).decode("ascii")
-        metadata = {
-            **panel_meta,
-            "interval": interval,
-            "market": market,
-            "usdtpair": usdtpair,
-            "btcpair": btcpair,
-            "volume": show_volume,
-            "width": width,
-            "height": actual_height,
-            "mime_type": "image/png",
-        }
-        return {
-            **metadata,
-            "_mcp_content": [
-                {"type": "image", "data": b64_data, "mimeType": "image/png"},
-                {"type": "text", "text": json.dumps(metadata, ensure_ascii=False)},
-            ],
-        }
-
-    # Side-by-side mode: COIN/USDT (left) | COIN/BTC (right)
-    assert usdt_candles is not None and btc_candles is not None
-    left_drawings = _parse_drawings(
-        _filter_drawings_for_panel(raw_drawings, interval=interval, pair="usdt", both_pairs=True),
-        usdt_candles[-limit:],
-    )
-    right_drawings = _parse_drawings(
-        _filter_drawings_for_panel(raw_drawings, interval=interval, pair="btc", both_pairs=True),
-        btc_candles[-limit:],
-    )
-    left_kwargs, left_meta, left_h = _prepare_chart_panel(
-        usdt_candles,
-        display_symbol=norm_sym,
-        interval=interval,
-        market=market,
-        limit=limit,
-        width=width,
-        height=height,
-        parsed_spec=parsed_spec,
-        show_volume=show_volume,
-        drawings=left_drawings,
-        right_offset=right_offset,
-    )
-    right_kwargs, right_meta, right_h = _prepare_chart_panel(
-        btc_candles,
-        display_symbol=btc_display,
-        interval=interval,
-        market=market,
-        limit=limit,
-        width=width,
-        height=height,
-        parsed_spec=parsed_spec,
-        show_volume=show_volume,
-        drawings=right_drawings,
-        right_offset=right_offset,
-    )
-    png_bytes = render_side_by_side_png(left_kwargs, right_kwargs, divider_width=SIDE_BY_SIDE_DIVIDER)
-    b64_data = base64.b64encode(png_bytes).decode("ascii")
-    total_width = width * 2 + SIDE_BY_SIDE_DIVIDER
-    total_height = max(left_h, right_h)
-
-    metadata = {
+    metadata: Dict[str, Any] = {
         "symbol": norm_sym,
-        "interval": interval,
         "market": market,
-        "usdtpair": True,
-        "btcpair": True,
-        "layout": "side_by_side",
+        "usdtpair": usdtpair,
+        "btcpair": btcpair,
         "volume": show_volume,
+        "closed_only": closed_only,
+    }
+    metadata.update({"intervals": target_ivs} if is_mtf else {"interval": interval})
+    if unavailable:
+        metadata["unavailable_panels"] = unavailable
+    if not available:
+        return {**metadata, "status": "unavailable"}
+
+    timeframes: Dict[str, Any] = {}
+    rows: List[List[Dict[str, Any]]] = []
+    row_heights: List[int] = []
+    for index, (iv, entries) in enumerate(available.items()):
+        panels: List[Dict[str, Any]] = []
+        heights: List[int] = []
+        panel_metadata: Dict[str, Any] = {}
+        for pair, data, display_symbol in entries:
+            # In a three-panel single-pair grid, the last panel spans both columns.
+            panel_width = width
+            if not both_pairs and len(available) == 3 and index == 2:
+                panel_width = min(1920, 2 * width + SIDE_BY_SIDE_DIVIDER)
+            drawings = _parse_drawings(
+                _filter_drawings_for_panel(raw_drawings, interval=iv, pair=pair, both_pairs=both_pairs),
+                data["candles"][-limit:],
+            )
+            panel, details, panel_height = _prepare_chart_panel(
+                data, display_symbol=display_symbol, interval=iv, market=market, limit=limit,
+                width=panel_width, height=height, parsed_spec=specs_by_iv.get(iv), show_volume=show_volume,
+                drawings=drawings, right_offset=right_offset,
+            )
+            panel_metadata[f"coin_{pair}"] = details
+            panels.append(panel)
+            heights.append(panel_height)
+        timeframes[iv] = panel_metadata if both_pairs else next(iter(panel_metadata.values()))
+        if not both_pairs and index % 2 == 1:
+            rows[-1].extend(panels)
+            row_heights[-1] = max(row_heights[-1], *heights)
+        else:
+            rows.append(panels)
+            row_heights.append(max(heights))
+
+    if is_mtf:
+        metadata.update({"layout": "grid", "timeframes": timeframes})
+    elif both_pairs:
+        layout = "side_by_side" if len(rows[0]) == 2 else "single"
+        metadata.update({"layout": layout, **timeframes[interval]})
+    else:
+        metadata.update(timeframes[interval])
+
+    total_width = max(
+        sum(panel["width"] for panel in row) + SIDE_BY_SIDE_DIVIDER * (len(row) - 1)
+        for row in rows
+    )
+    total_height = sum(row_heights) + SIDE_BY_SIDE_DIVIDER * (len(rows) - 1)
+    metadata.update({
+        "status": "partial" if unavailable else "ok",
         "width": total_width,
         "height": total_height,
         "mime_type": "image/png",
-        "coin_usdt": left_meta,
-        "coin_btc": right_meta,
-    }
+    })
+    png_bytes = render_grid_png(rows, divider_width=SIDE_BY_SIDE_DIVIDER)
     return {
         **metadata,
         "_mcp_content": [
-            {"type": "image", "data": b64_data, "mimeType": "image/png"},
+            {"type": "image", "data": base64.b64encode(png_bytes).decode("ascii"), "mimeType": "image/png"},
             {"type": "text", "text": json.dumps(metadata, ensure_ascii=False)},
         ],
     }

@@ -1,6 +1,6 @@
 ![Binance OHLCV Cacher Banner](assets/banner.png)
 
-# Binance OHLCV Cacher (v0.3.1)
+# Binance OHLCV Cacher (v0.3.2)
 
 A lightweight, **zero-dependency** Python tool for streaming and caching Binance **Spot** and **USD-M Futures** candlestick (OHLCV) data locally as JSON.
 
@@ -58,7 +58,9 @@ The built-in **MCP (Model Context Protocol)** server lets AI assistants (such as
 
 - **Enable / Configure:** Open **Settings → MCP Server** inside the TUI to turn the server **ON / OFF** or change its port (default: `http://127.0.0.1:8081/mcp`).
 - **Background Access:** When **Daemon Mode** is turned **ON**, the MCP server stays running in the background even after you close the TUI, so your AI assistant always has access to fresh data.
-- **Fast Cache-First Reads:** Market data and summary tools read directly from your local cache for instant responses without waiting on external API calls.
+- **Cache-first reads:** Market data and summary tools use the local cache. When they find missing candles inside cached history, the server tries to fetch the exact interval from Binance and repairs the cache before responding.
+
+Use the [Binance OHLCV MCP skill](skills/binance-ohlcv-mcp/SKILL.md) to teach an AI agent how to choose tools, interpret cached data, render charts, and manage the watchlist. Load the skill in your agent's skill directory and connect the MCP server using the client configuration below.
 
 ### Available MCP Tools
 

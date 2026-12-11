@@ -14,6 +14,7 @@ By default, the chart renders **pure price action** (no indicators, no volume) o
 | `interval` | `string` | No | First saved interval or `"1h"` | Single candlestick timeframe (`15m`, `1h`, `4h`, `1d`, etc.) |
 | `intervals` | `array` | No | *(none)* | List of 2–4 timeframes to render in one multi-timeframe grid image (e.g. `["4h", "1h", "15m"]` or `["4h", "1h", "15m", "5m"]`) |
 | `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `closed_only` | `boolean` | No | `false` | Plot and compute indicators using only closed candles |
 | `limit` | `integer` | No | `100` | Number of recent candles to plot (`10–300`) |
 | `usdtpair` | `boolean` | No | `true` | Include the `coin/USDT` chart panel |
 | `btcpair` | `boolean` | No | `false` | Include the `coin/BTC` ratio chart panel (`usdtpair: false, btcpair: true` for BTC only; both `true` for side-by-side) |
@@ -23,6 +24,8 @@ By default, the chart renders **pure price action** (no indicators, no volume) o
 | `right_offset` | `integer` | No | Auto (`2–5`) | Empty candle slots to leave on the right side of the latest candle (`0–50`) |
 | `width` | `integer` | No | `1280` | Panel width in pixels (`640–1920`). Doubled (`2 * width + 4`) when both pairs are enabled |
 | `height` | `integer` | No | `720` | Main candlestick height in pixels (`360–1080`). Each active sub-pane (`RSI`/`MACD`) adds `170px` |
+
+The response reports `status: "partial"` when it renders some requested panels and `status: "unavailable"` when it cannot render any panel. `unavailable_panels` contains the `interval`, `pair`, `status`, and `reason` for each skipped panel. An unavailable response contains JSON only. Available panels include `data_quality`. The server attempts [cache gap repair](ohlcv_get.md#time-range) before rendering. Dashed vertical dividers mark remaining gaps, and indicator overlays only use the contiguous tail after the last gap.
 
 ## Drawing Types (`drawings`)
 
