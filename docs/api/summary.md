@@ -15,6 +15,7 @@ For a gapped window, `window_change_pct` is `null` and indicators use only the u
 | `symbol` | `string` | Yes | — | Trading pair or base asset (e.g. `BTCUSDT` or `BTC`) |
 | `intervals` | `string` | No | Saved intervals or `15m,1h,4h,1d` | Comma-separated timeframes |
 | `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `closed_only` | `boolean` (`0`/`1`) | No | `0` | If `1`/`true`, summarize and compute indicators using only closed candles |
 | `btcpair` | `boolean` (`0`/`1`) | No | `0` | If `1`/`true`, include summaries for both `coin_usdt` and `coin_btc` |
 | `indicators` | `string` | No | All defaults | Comma-separated indicator names (e.g. `indicators=ema9,ema21,sma200,macd`) |
 | `ema` | `string` | No | — | Comma-separated EMA periods (e.g. `ema=9,21,55`) |

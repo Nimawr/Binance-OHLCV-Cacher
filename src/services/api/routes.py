@@ -5,12 +5,13 @@ from __future__ import annotations
 import time
 import urllib.parse
 from http import HTTPStatus
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.cache import read_cached_ohlcv, read_cached_ratio_ohlcv, sync_ratio_to_cache
+from core.cache.storage import _result_with_candles
 from core.config import APP_VERSION, normalize_interval, normalize_symbol
 from core.formatters import compact_ohlcv_payload
-from services.mcp.tools._common import read_cached_pair
+from services.mcp.tools._common import candle_window, read_cached_pair
 from services.mcp.tools.get_indicators import run as run_indicators_tool
 from services.mcp.tools.get_multi_timeframe_summary import run as run_summary_tool
 from services.mcp.tools.get_watchlist import run as run_watchlist_tool
@@ -18,6 +19,33 @@ from services.mcp.tools.health import run as run_health_tool
 from .context import _LocalApiContext
 
 JsonResponse = Tuple[HTTPStatus, Dict[str, Any]]
+
+
+def _parse_bool_query_param(qs: Dict[str, List[str]], key: str, default: bool = False) -> bool:
+    raw = (qs.get(key, [""])[0] or "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"'{key}' query param must be a boolean (0/1 or true/false).")
+
+
+def _apply_ohlcv_window(
+    res: Optional[Dict[str, Any]],
+    limit: int,
+    closed_only: bool,
+) -> Optional[Dict[str, Any]]:
+    if res is None:
+        return None
+    if not closed_only:
+        if limit > 0 and len(res["candles"]) > limit:
+            return _result_with_candles(res, res["candles"][-limit:])
+        return res
+    eff_limit = limit if limit > 0 else len(res["candles"])
+    candles = candle_window(res, eff_limit, closed_only=True)
+    return _result_with_candles(res, candles)
 
 
 def _parse_indicator_query_params(qs: Dict[str, Any]) -> Any:
@@ -53,10 +81,10 @@ def _handle_index() -> JsonResponse:
         "endpoints": [
             "GET /api/health",
             "GET /api/watchlist",
-            "GET /api/ohlcv?symbol=BTCUSDT&interval=1h&market=futures&limit=100&vs=&btcpair=0&format=full",
+            "GET /api/ohlcv?symbol=BTCUSDT&interval=1h&market=futures&limit=100&vs=&btcpair=0&closed_only=0&format=full",
             "GET /api/ohlcv/<symbol>/<interval>",
-            "GET /api/summary?symbol=BTCUSDT&intervals=15m,1h,4h&btcpair=0&market=futures",
-            "GET /api/indicators?symbol=BTCUSDT&interval=1h&ema=9,21&sma=50,200&macd=12,26,9&history=1",
+            "GET /api/summary?symbol=BTCUSDT&intervals=15m,1h,4h&btcpair=0&closed_only=0&market=futures",
+            "GET /api/indicators?symbol=BTCUSDT&interval=1h&ema=9,21&sma=50,200&macd=12,26,9&closed_only=0&history=1",
         ],
     }
 
@@ -87,13 +115,15 @@ def _handle_summary(ctx: _LocalApiContext, qs: Dict[str, List[str]]) -> JsonResp
     raw_ivs = (qs.get("intervals", [""])[0] or "").strip()
     intervals_arg = [s.strip() for s in raw_ivs.split(",") if s.strip()] if raw_ivs else None
     indicators_arg = _parse_indicator_query_params(qs)
-    btcpair = qs.get("btcpair", ["0"])[0].lower() in ("1", "true", "yes")
+    btcpair = _parse_bool_query_param(qs, "btcpair", False)
+    closed_only = _parse_bool_query_param(qs, "closed_only", False)
     payload = run_summary_tool(
         {
             "symbol": raw_sym,
             "intervals": intervals_arg,
             "market": market,
             "btcpair": btcpair,
+            "closed_only": closed_only,
             "indicators": indicators_arg,
         },
         cache_dir=ctx.cache_dir,
@@ -110,7 +140,8 @@ def _handle_indicators(ctx: _LocalApiContext, qs: Dict[str, List[str]]) -> JsonR
     market = (qs.get("market", [params["market"]])[0] or params["market"]).lower()
     default_iv = params["intervals"][0] if params["intervals"] else "1h"
     raw_iv = (qs.get("interval", [default_iv])[0] or default_iv).strip()
-    btcpair = qs.get("btcpair", ["0"])[0].lower() in ("1", "true", "yes")
+    btcpair = _parse_bool_query_param(qs, "btcpair", False)
+    closed_only = _parse_bool_query_param(qs, "closed_only", False)
     history = int(qs.get("history", ["1"])[0] or 1)
     ind_spec = _parse_indicator_query_params(qs)
 
@@ -120,6 +151,7 @@ def _handle_indicators(ctx: _LocalApiContext, qs: Dict[str, List[str]]) -> JsonR
             "interval": raw_iv,
             "market": market,
             "btcpair": btcpair,
+            "closed_only": closed_only,
             "history": history,
             "indicators": ind_spec,
         },
@@ -149,7 +181,8 @@ def _handle_ohlcv(ctx: _LocalApiContext, path: str, qs: Dict[str, List[str]]) ->
         return HTTPStatus.BAD_REQUEST, {"error": "market must be 'spot' or 'futures'."}
 
     limit = int(qs.get("limit", ["0"])[0] or 0)
-    btcpair = qs.get("btcpair", ["0"])[0].lower() in ("1", "true", "yes")
+    btcpair = _parse_bool_query_param(qs, "btcpair", False)
+    closed_only = _parse_bool_query_param(qs, "closed_only", False)
     vs_raw = (qs.get("vs", [""])[0] or "").strip()
     fmt = (qs.get("format", ["full"])[0] or "full").strip().lower()
     if fmt not in ("full", "compact"):
@@ -161,31 +194,35 @@ def _handle_ohlcv(ctx: _LocalApiContext, path: str, qs: Dict[str, List[str]]) ->
             symbol=sym,
             interval=iv,
             market=market,
-            limit=eff_limit,
+            limit=None if closed_only else eff_limit,
             cache_dir=ctx.cache_dir,
         )
         if pair["coin_usdt"] is None and pair["coin_btc"] is None:
             return HTTPStatus.NOT_FOUND, {"error": f"No cached candles for {sym} {iv} ({market})."}
+        usdt_window = _apply_ohlcv_window(pair["coin_usdt"], eff_limit, closed_only)
+        btc_window = _apply_ohlcv_window(pair["coin_btc"], eff_limit, closed_only)
         coin_usdt = (
-            compact_ohlcv_payload(pair["coin_usdt"])
-            if fmt == "compact" and pair["coin_usdt"] is not None
-            else pair["coin_usdt"]
+            compact_ohlcv_payload(usdt_window)
+            if fmt == "compact" and usdt_window is not None
+            else usdt_window
         )
         coin_btc = (
-            compact_ohlcv_payload(pair["coin_btc"])
-            if fmt == "compact" and pair["coin_btc"] is not None
-            else pair["coin_btc"]
+            compact_ohlcv_payload(btc_window)
+            if fmt == "compact" and btc_window is not None
+            else btc_window
         )
         return HTTPStatus.OK, {
             "symbol": sym,
             "interval": iv,
             "market": market,
             "btcpair": True,
+            "closed_only": closed_only,
             "format": fmt,
             "coin_usdt": coin_usdt,
             "coin_btc": coin_btc,
         }
 
+    read_limit = None if closed_only else (limit if limit > 0 else None)
     if vs_raw:
         den = normalize_symbol(vs_raw)
         res = read_cached_ratio_ohlcv(
@@ -194,7 +231,7 @@ def _handle_ohlcv(ctx: _LocalApiContext, path: str, qs: Dict[str, List[str]]) ->
             interval=iv,
             market=market,
             cache_dir=ctx.cache_dir,
-            limit=limit if limit > 0 else None,
+            limit=read_limit,
         )
         if res is None and den == "BTCUSDT":
             sync_ratio_to_cache(
@@ -210,10 +247,12 @@ def _handle_ohlcv(ctx: _LocalApiContext, path: str, qs: Dict[str, List[str]]) ->
                 interval=iv,
                 market=market,
                 cache_dir=ctx.cache_dir,
-                limit=limit if limit > 0 else None,
+                limit=read_limit,
             )
         if res is None:
             return HTTPStatus.NOT_FOUND, {"error": f"No cached ratio for {sym}/{den} {iv} ({market})."}
+        res = _apply_ohlcv_window(res, limit, closed_only)
+        assert res is not None
         return HTTPStatus.OK, compact_ohlcv_payload(res) if fmt == "compact" else res
 
     res = read_cached_ohlcv(
@@ -221,10 +260,12 @@ def _handle_ohlcv(ctx: _LocalApiContext, path: str, qs: Dict[str, List[str]]) ->
         interval=iv,
         market=market,
         cache_dir=ctx.cache_dir,
-        limit=limit if limit > 0 else None,
+        limit=read_limit,
     )
     if res is None:
         return HTTPStatus.NOT_FOUND, {"error": f"No cached candles for {sym} {iv} ({market})."}
+    res = _apply_ohlcv_window(res, limit, closed_only)
+    assert res is not None
     return HTTPStatus.OK, compact_ohlcv_payload(res) if fmt == "compact" else res
 
 

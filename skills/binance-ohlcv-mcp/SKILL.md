@@ -24,7 +24,7 @@ An MCP error, missing series, stale cache, or unavailable image is a reason to d
 | Raw candles or a historical range | `ohlcv_get` | Pass `timeframes` as `[{"interval":"1h","limit":100}]` with a limit of 1–1000 per timeframe. Add `start_time` and `end_time` as needed. |
 | Indicator values or crossover history | `ohlcv_indicators` | Pass `symbol`, one `interval` and indicators such as `["ema9","ema21","macd"]` or `{"ema":[9,21]}`. Use `history: 1` for latest values or 2–200 for series aligned with `timestamps`. For a crossover, compare successive values. Describe a crossover involving the forming candle as provisional. |
 | Candlestick image | `ohlcv_chart` | Pass `symbol` and `interval`, or `intervals` with 2–4 timeframes. Use `limit` (10–300), `volume`, or `indicators` where relevant. Use the native `image/png` block and read the structured metadata. |
-| Suspected sync or service issue | `ohlcv_health` | Pass `{}`. Inspect WebSocket connection, daemon state, and active market. A healthy service can still have stale or missing candles. |
+| Suspected sync or service issue | `ohlcv_health` | Pass `{}`. Inspect WebSocket connection, daemon state, active market, and any `cache_repairs` or `cache_repair_errors`. A healthy service can still have stale or missing candles. |
 | Add or remove saved symbols | `ohlcv_manage_watchlist` | Pass `action` (`add` or `remove`) and a nonempty `symbols` array. Follow the mutation rules below. |
 
 Use the tool that answers the request directly. Check the watchlist for discovery or targeted diagnostics. A symbol absent from the saved watchlist may still have cached data, so try the requested read directly.
@@ -63,7 +63,7 @@ For annotations, the MCP server expects `drawings` as an array of objects with a
 
 ## Change the watchlist only on request
 
-Call `ohlcv_manage_watchlist` for a user-requested add or remove. Remove with `delete_cache: false` by default. Set `delete_cache: true` only when deletion is explicitly authorized, and use the authorized market scope. `market` scopes deletion only, defaults to `all`, and does not scope watchlist membership. Report the returned `changed` list and, for deletion, `deleted_cache_paths`. Adding a symbol updates the saved list. Check for actual cached candles if the user also needs data.
+Call `ohlcv_manage_watchlist` for a user-requested add or remove. When adding symbols, pass `validate: true` if you want Binance symbol verification before saving, and report any returned `invalid_symbols`. Remove with `delete_cache: false` by default. Set `delete_cache: true` only when deletion is explicitly authorized, and use the authorized market scope. `market` scopes cache deletion (defaults to `all`) or validation when `validate: true`, and does not scope watchlist membership. Report the returned `changed` list and, for deletion, `deleted_cache_paths`. Adding a symbol updates the saved list. Check for actual cached candles if the user also needs data.
 
 ## Example tool arguments
 

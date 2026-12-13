@@ -131,15 +131,19 @@ class _Canvas:
             return
         inv = 1.0 - alpha
         cr, cg, cb = color[0] * alpha, color[1] * alpha, color[2] * alpha
+        r_lut = bytes(int(i * inv + cr) for i in range(256))
+        g_lut = bytes(int(i * inv + cg) for i in range(256))
+        b_lut = bytes(int(i * inv + cb) for i in range(256))
         stride = w * 3
+        row_start = x0 * 3
+        row_end = x1 * 3
         buf = self.buf
         for y in range(y0, y1):
-            base = y * stride + x0 * 3
-            for _ in range(x1 - x0):
-                buf[base] = int(buf[base] * inv + cr)
-                buf[base + 1] = int(buf[base + 1] * inv + cg)
-                buf[base + 2] = int(buf[base + 2] * inv + cb)
-                base += 3
+            s = y * stride + row_start
+            e = y * stride + row_end
+            buf[s:e:3] = buf[s:e:3].translate(r_lut)
+            buf[s + 1 : e : 3] = buf[s + 1 : e : 3].translate(g_lut)
+            buf[s + 2 : e : 3] = buf[s + 2 : e : 3].translate(b_lut)
 
     def hline(self, x0: int, x1: int, y: int, color: RGB, dash: int = 0, gap: int = 0) -> None:
         if y < 0 or y >= self.height:
@@ -306,7 +310,7 @@ class _Canvas:
             src = y * stride
             raw[dst + 1 : dst + 1 + stride] = buf[src : src + stride]
 
-        compressed = zlib.compress(bytes(raw), level=6)
+        compressed = zlib.compress(raw, level=3)
 
         def _chunk(tag: bytes, data: bytes) -> bytes:
             crc = zlib.crc32(tag + data) & 0xFFFFFFFF

@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from core.config import DEFAULT_CACHE_DIR, normalize_symbol
 
+_NON_CACHE_JSON_FILES = frozenset({"state.json", "daemon_status.json", "watchlist_listener.json"})
+
 
 def format_bytes(num_bytes: int) -> str:
     """Format byte count into a human-readable string."""
@@ -40,7 +42,7 @@ def get_cache_stats(
     if root.is_dir():
         for dirpath, _, filenames in os.walk(root):
             for fname in filenames:
-                if not fname.endswith(".json") or fname in ("state.json",):
+                if not fname.endswith(".json") or fname in _NON_CACHE_JSON_FILES:
                     continue
                 fp = Path(dirpath) / fname
                 try:

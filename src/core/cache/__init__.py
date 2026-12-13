@@ -16,7 +16,9 @@ from .storage import (
     _ratio_cache_file_path,
     _read_cache_json_file,
     _slice_result,
+    read_cached_meta,
     read_cached_ohlcv,
+    read_cached_ratio_meta,
     read_cached_ratio_ohlcv,
 )
 from .sync import (
@@ -46,7 +48,9 @@ __all__ = [
     "fetch_ratio_ohlcv",
     "format_bytes",
     "get_cache_stats",
+    "read_cached_meta",
     "read_cached_ohlcv",
+    "read_cached_ratio_meta",
     "read_cached_ratio_ohlcv",
     "repair_watchlist_gaps",
     "sync_ohlcv_to_cache",

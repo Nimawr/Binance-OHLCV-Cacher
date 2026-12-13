@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional
 from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, _interval_to_ms, normalize_interval, normalize_symbol
 from services.indicators import compute_custom_indicators, compute_indicators, parse_indicator_spec
 from ._common import (
-    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_series, read_cached_pair, resolve_closed_only, resolve_market,
+    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_intervals, resolve_closed_only, resolve_market,
 )
 
 TOOL_SPEC: Dict[str, Any] = {
@@ -132,17 +132,20 @@ def run(
     else:
         intervals = [normalize_interval(str(iv)) for iv in raw_intervals]
 
+    fetched_by_iv = read_analysis_intervals(
+        symbol=norm_sym,
+        intervals=intervals,
+        market=market,
+        cache_dir=cache_dir,
+        btcpair=btcpair,
+        timeout=timeout,
+        proxy=proxy,
+    )
     timeframes: Dict[str, Any] = {}
     for iv in intervals:
+        pair = fetched_by_iv[iv]
         if not btcpair:
-            usdt_res = read_analysis_series(
-                symbol=norm_sym,
-                interval=iv,
-                market=market,
-                cache_dir=cache_dir,
-                timeout=timeout,
-                proxy=proxy,
-            )
+            usdt_res = pair["coin_usdt"]
             if automatic and (not usdt_res or not usdt_res["candles"]):
                 continue
             timeframes[iv] = _summarize_candles(
@@ -154,15 +157,6 @@ def run(
             )
             continue
 
-        pair = read_cached_pair(
-            symbol=norm_sym,
-            interval=iv,
-            market=market,
-            limit=None,
-            cache_dir=cache_dir,
-            timeout=timeout,
-            proxy=proxy,
-        )
         if automatic and not any(data and data["candles"] for data in pair.values()):
             continue
         if norm_sym == "BTCUSDT":

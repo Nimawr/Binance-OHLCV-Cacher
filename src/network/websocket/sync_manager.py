@@ -24,10 +24,12 @@ from core.config import (
 )
 from core.cache.storage import _candle_write_lock, _publish_staged_json, _stage_json_write
 from network.rest import _build_meta, _compute_ratio_result
-from .cache_repair import CacheRepairResult, repair_cached_series
+from .cache_repair import CacheRepairResult, _file_stamp, repair_cached_series
 from .client import _MiniWebSocket
 
 _CACHE_CHECK_INTERVAL_SEC = 60.0
+_WS_PING_IDLE_SEC = 25.0
+_WS_PONG_TIMEOUT_SEC = 15.0
 
 
 class _BackgroundSyncManager:
@@ -46,6 +48,8 @@ class _BackgroundSyncManager:
         self._lock = threading.Lock()
         self._live_ticks: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self._cache_repairs: set[str] = set()
+        self._cache_repair_errors: Dict[str, str] = {}
+        self._written_stamps: Dict[Tuple[str, str, str], Tuple[int, int, int]] = {}
         self.running = False
         self.cycles = 0
         self.messages = 0
@@ -99,6 +103,7 @@ class _BackgroundSyncManager:
             self.connected_since = None
             self._live_ticks.clear()
             self._cache_repairs.clear()
+            self._cache_repair_errors.clear()
         self._emit_ws_event()
         return True
 
@@ -173,25 +178,32 @@ class _BackgroundSyncManager:
             if not entry or not entry.get("candles"):
                 continue
             path = _cache_file_path(cache_dir, market, sym, iv)
+            stamp_key = (market, sym, iv)
             with _candle_write_lock(path):
                 candles = entry["candles"]
-                on_disk = read_cached_ohlcv(sym, iv, market=market, cache_dir=cache_dir)
-                if on_disk:
-                    # An MCP request may have filled a gap since this process last read the file.
-                    merged = {c["timestamp"]: c for c in candles}
-                    for candle in on_disk["candles"]:
-                        ts = candle["timestamp"]
-                        if ts >= candles[0]["timestamp"]:
-                            live = merged.get(ts)
-                            if live is None or (candle.get("is_closed") and not live.get("is_closed")):
-                                merged[ts] = candle
-                    candles = [merged[ts] for ts in sorted(merged)]
-                    if params["cache_limit"] > 0:
-                        candles = candles[-params["cache_limit"]:]
-                    entry["candles"] = candles
+                cur_stamp = _file_stamp(path)
+                prev_stamp = self._written_stamps.get(stamp_key)
+                if cur_stamp is not None and cur_stamp != prev_stamp:
+                    on_disk = read_cached_ohlcv(sym, iv, market=market, cache_dir=cache_dir)
+                    if on_disk:
+                        # An external writer (e.g. MCP gap repair) updated the file since our last flush.
+                        merged = {c["timestamp"]: c for c in candles}
+                        for candle in on_disk["candles"]:
+                            ts = candle["timestamp"]
+                            if ts >= candles[0]["timestamp"]:
+                                live = merged.get(ts)
+                                if live is None or (candle.get("is_closed") and not live.get("is_closed")):
+                                    merged[ts] = candle
+                        candles = [merged[ts] for ts in sorted(merged)]
+                        if params["cache_limit"] > 0:
+                            candles = candles[-params["cache_limit"]:]
+                        entry["candles"] = candles
                 endpoint = entry.get("meta", {}).get("endpoint", f"wss://{market}")
                 entry["meta"] = _build_meta(candles, market, endpoint, sym, iv, now_ms)
                 _atomic_write_json(path, entry)
+                new_stamp = _file_stamp(path)
+                if new_stamp is not None:
+                    self._written_stamps[stamp_key] = new_stamp
             if sym == "BTCUSDT":
                 dirty_ivs_for_btc.add(iv)
 
@@ -212,7 +224,7 @@ class _BackgroundSyncManager:
                     ratio_res = _compute_ratio_result(num_res, den_res)
                     ratio_path = _ratio_cache_file_path(cache_dir, market, sym, "BTCUSDT", iv)
                     with _stage_json_write(ratio_path, ratio_res) as staged:
-                        with self._ratio_write_lock:
+                        with self._ratio_write_lock, _candle_write_lock(ratio_path):
                             _publish_staged_json(staged, ratio_path)
 
         dirty.difference_update(dirty_syms)
@@ -299,6 +311,7 @@ class _BackgroundSyncManager:
                 self.connected = False
                 self.connected_since = None
                 self._cache_repairs.clear()
+                self._cache_repair_errors.clear()
 
     @staticmethod
     def _stream_config(params: Dict[str, Any]) -> Tuple[Any, ...]:
@@ -329,6 +342,7 @@ class _BackgroundSyncManager:
                 with self._lock:
                     self._cache_repairs.difference_update(saved_on_flush)
                 saved_on_flush.clear()
+                self._emit_ws_event()
 
         def service_cache(params: Dict[str, Any], pairs: List[Tuple[str, str]], connected: bool) -> bool:
             nonlocal next_cache_check
@@ -337,10 +351,10 @@ class _BackgroundSyncManager:
             market = params["market"].strip().lower()
             completed = []
 
-            # Apply only a few results between live messages. The socket thread
-            # owns both the in-memory candles and all writes to the cache.
+            # Apply a bounded batch of repair results between live messages. The
+            # socket thread owns both the in-memory candles and all cache writes.
             processed = 0
-            while not connected or processed < 4:
+            while not connected or processed < 16:
                 try:
                     repair = repairs.get_nowait()
                 except Empty:
@@ -361,11 +375,16 @@ class _BackgroundSyncManager:
             if processed:
                 with self._lock:
                     self._cache_repairs.difference_update(completed)
+                    self._cache_repair_errors = {
+                        f"{market}:{s}:{iv}": err for (s, iv), err in repair_errors.items()
+                    }
                     if repair_errors:
                         (sym, iv), error = next(iter(repair_errors.items()))
                         self.last_error = f"Cache {sym} {iv}: {error}"
                     elif self.last_error and self.last_error.startswith("Cache "):
                         self.last_error = None
+                if completed or repair_errors:
+                    self._emit_ws_event()
 
             now = time.monotonic()
             if (
@@ -402,16 +421,21 @@ class _BackgroundSyncManager:
                     repair_cancel.set()
                     with self._lock:
                         self._cache_repairs.clear()
+                        self._cache_repair_errors.clear()
                     repair_cancel = threading.Event()
                     repairs = SimpleQueue()
                     repair_errors.clear()
                     saved_on_flush.clear()
                     mem.clear()
                     dirty.clear()
+                    self._written_stamps.clear()
                     for sym, iv in pairs:
                         cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=params["cache_dir"])
                         if cached and cached["candles"]:
                             mem[(sym, iv)] = cached
+                            st = _file_stamp(_cache_file_path(params["cache_dir"], market, sym, iv))
+                            if st is not None:
+                                self._written_stamps[(market, sym, iv)] = st
                     next_cache_check = 0.0
                     active_config = config
 
@@ -434,6 +458,7 @@ class _BackgroundSyncManager:
                     if not started_repair and not (self._repair_thread and self._repair_thread.is_alive()):
                         next_cache_check = 0.0
                     last_flush = last_rx = time.monotonic()
+                    ping_sent_at: Optional[float] = None
 
                     while not self._stop_event.is_set():
                         cur_params = self._get_sync_params()
@@ -441,17 +466,29 @@ class _BackgroundSyncManager:
                             break
 
                         msg = ws.recv_text(timeout=1.0)
+                        now_m = time.monotonic()
                         closed_candle = False
+                        ws_rx = getattr(ws, "last_rx_monotonic", 0.0)
                         if msg is not None:
-                            last_rx = time.monotonic()
+                            last_rx = now_m
+                            ping_sent_at = None
                             closed_candle = self._apply_ws_message(msg, market, mem, dirty, params["cache_limit"])
-                        elif (time.monotonic() - last_rx) >= 25.0:
-                            ws._send_frame(0x9, b"keepalive")
-                            last_rx = time.monotonic()
+                        elif ws_rx > last_rx:
+                            last_rx = ws_rx
+                            ping_sent_at = None
+                        elif ping_sent_at is None:
+                            if (now_m - last_rx) >= _WS_PING_IDLE_SEC:
+                                ws.send_ping(b"keepalive")
+                                ping_sent_at = now_m
+                        elif (now_m - ping_sent_at) >= _WS_PONG_TIMEOUT_SEC:
+                            raise ConnectionError("WebSocket keepalive PONG timed out (half-open connection).")
 
                         service_cache(cur_params, pairs, connected=True)
                         now_m = time.monotonic()
-                        if dirty and (closed_candle or (now_m - last_flush) >= 2.0):
+                        repair_flush_due = bool(saved_on_flush) and (
+                            repairs.empty() or (now_m - last_flush) >= 0.35
+                        )
+                        if dirty and (closed_candle or repair_flush_due or (now_m - last_flush) >= 2.0):
                             flush_cache(cur_params)
                             last_flush = now_m
 
@@ -494,4 +531,5 @@ class _BackgroundSyncManager:
                 "last_sync_utc": self.last_sync_utc,
                 "last_error": self.last_error,
                 "cache_repairs": sorted(self._cache_repairs),
+                "cache_repair_errors": dict(self._cache_repair_errors),
             }

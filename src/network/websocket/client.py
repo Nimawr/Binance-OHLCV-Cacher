@@ -8,6 +8,7 @@ import os
 import socket
 import ssl
 import struct
+import time
 import urllib.parse
 import urllib.request
 from typing import Optional
@@ -19,6 +20,9 @@ class _MiniWebSocket:
     def __init__(self, sock: ssl.SSLSocket, initial_buf: bytes = b"") -> None:
         self._sock = sock
         self._buf = bytearray(initial_buf)
+        now = time.monotonic()
+        self.last_rx_monotonic = now
+        self.last_pong_monotonic = 0.0
 
     @classmethod
     def _resolve_proxy(cls, proxy: Optional[str]) -> Optional[str]:
@@ -144,6 +148,9 @@ class _MiniWebSocket:
     def send_text(self, text: str) -> None:
         self._send_frame(0x1, text.encode("utf-8"))
 
+    def send_ping(self, payload: bytes = b"keepalive") -> None:
+        self._send_frame(0x9, payload)
+
     def recv_text(self, timeout: float = 2.0) -> Optional[str]:
         """Receive next text message (returns None on timeout, handles PING/PONG & fragmentation)."""
         frag_buf = bytearray()
@@ -178,20 +185,26 @@ class _MiniWebSocket:
                     raise EOFError(f"WebSocket CLOSE ({code}): {reason or 'no reason'}")
                 raise EOFError("WebSocket CLOSE frame received.")
             if opcode == 0x9:  # PING -> reply PONG
+                self.last_rx_monotonic = time.monotonic()
                 try:
                     self._send_frame(0xA, payload)
                 except OSError:
                     pass
                 continue
             if opcode == 0xA:  # PONG
+                now = time.monotonic()
+                self.last_rx_monotonic = now
+                self.last_pong_monotonic = now
                 continue
 
             if opcode in (0x1, 0x2):
+                self.last_rx_monotonic = time.monotonic()
                 if fin:
                     return payload.decode("utf-8", errors="replace")
                 frag_opcode = opcode
                 frag_buf = bytearray(payload)
             elif opcode == 0x0 and frag_opcode is not None:
+                self.last_rx_monotonic = time.monotonic()
                 frag_buf.extend(payload)
                 if fin:
                     return bytes(frag_buf).decode("utf-8", errors="replace")

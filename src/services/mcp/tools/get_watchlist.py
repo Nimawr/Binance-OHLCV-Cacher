@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from core.cache import read_cached_ohlcv, read_cached_ratio_ohlcv
+from core.cache import read_cached_meta, read_cached_ratio_meta
 from core.config import DEFAULT_CACHE_DIR, normalize_symbol
 from ._common import load_state, resolve_market
 
@@ -57,29 +57,29 @@ def run(
         latest_time: Optional[str] = None
         latest_order = ("", "")
         for iv in intervals:
-            cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=cache_dir)
-            if cached and cached.get("candles"):
+            meta = read_cached_meta(sym, iv, market=market, cache_dir=cache_dir)
+            count = int(meta.get("count") or 0) if meta else 0
+            if meta and count > 0:
                 cached_intervals.append(iv)
-                candles = cached["candles"]
-                last = candles[-1]
-                candle_time = last.get("datetime_utc") or last.get("open_time_utc")
-                fetched_at = cached["meta"].get("fetched_at_utc")
+                candle_time = meta.get("end_utc")
+                fetched_at = meta.get("fetched_at_utc")
                 order = (candle_time or "", fetched_at or "")
                 if latest_close is None or order > latest_order:
-                    latest_close = float(last["close"])
+                    if meta.get("latest_close") is not None:
+                        latest_close = float(meta["latest_close"])
                     latest_time = candle_time
                     latest_order = order
                 if symbol_filter is not None:
-                    cache_details[iv] = {"candle_count": len(candles), "fetched_at_utc": fetched_at}
+                    cache_details[iv] = {"candle_count": count, "fetched_at_utc": fetched_at}
             if sym != "BTCUSDT":
-                btc_cached = read_cached_ratio_ohlcv(
+                btc_meta = read_cached_ratio_meta(
                     numerator=sym,
                     denominator="BTCUSDT",
                     interval=iv,
                     market=market,
                     cache_dir=cache_dir,
                 )
-                if btc_cached and btc_cached.get("candles"):
+                if btc_meta and int(btc_meta.get("count") or 0) > 0:
                     cached_btc_pair_intervals.append(iv)
 
         item: Dict[str, Any] = {

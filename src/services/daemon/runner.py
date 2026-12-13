@@ -23,8 +23,11 @@ from .state import (
     daemon_pid_path,
     daemon_status_path,
     get_daemon_status,
+    rotate_daemon_log,
     tui_pid_path,
 )
+
+_STATUS_WRITE_INTERVAL_SEC = 3.0
 
 
 def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = False) -> int:
@@ -120,6 +123,8 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
     status_file = daemon_status_path(cache_dir)
     daemon_started_mono = time.monotonic()
     last_report = time.monotonic()
+    last_status_write = 0.0
+    last_status_sig: Optional[tuple] = None
     last_err: Optional[str] = None
     try:
         while not stop_requested:
@@ -166,27 +171,46 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
                 mcp_mgr.restart(want_mcp_port)
 
             snap = bg.status_dict()
-            _atomic_write_json(
-                status_file,
-                {
-                    "pid": os.getpid(),
-                    "uptime_sec": max(0.0, time.monotonic() - daemon_started_mono),
-                    "updated_at_ms": int(time.time() * 1000),
-                    "ws": snap,
-                    "api_running": api_mgr.running,
-                    "api_port": api_mgr.port if api_mgr.running else want_port,
-                    "api_error": api_mgr.last_error,
-                    "mcp_running": mcp_mgr.running,
-                    "mcp_port": mcp_mgr.port if mcp_mgr.running else want_mcp_port,
-                    "mcp_error": mcp_mgr.last_error,
-                    "live_ticks": bg.live_ticks_snapshot(),
-                },
+            now_mono = time.monotonic()
+            status_sig = (
+                snap["running"],
+                snap["connected"],
+                snap["cycles"],
+                snap["last_error"],
+                tuple(snap.get("cache_repairs", ())),
+                tuple(sorted((snap.get("cache_repair_errors") or {}).items())),
+                api_mgr.running,
+                api_mgr.port if api_mgr.running else want_port,
+                api_mgr.last_error,
+                mcp_mgr.running,
+                mcp_mgr.port if mcp_mgr.running else want_mcp_port,
+                mcp_mgr.last_error,
             )
+            if status_sig != last_status_sig or (now_mono - last_status_write) >= _STATUS_WRITE_INTERVAL_SEC:
+                _atomic_write_json(
+                    status_file,
+                    {
+                        "pid": os.getpid(),
+                        "uptime_sec": max(0.0, now_mono - daemon_started_mono),
+                        "updated_at_ms": int(time.time() * 1000),
+                        "ws": snap,
+                        "api_running": api_mgr.running,
+                        "api_port": api_mgr.port if api_mgr.running else want_port,
+                        "api_error": api_mgr.last_error,
+                        "mcp_running": mcp_mgr.running,
+                        "mcp_port": mcp_mgr.port if mcp_mgr.running else want_mcp_port,
+                        "mcp_error": mcp_mgr.last_error,
+                        "live_ticks": bg.live_ticks_snapshot(),
+                    },
+                )
+                last_status_sig = status_sig
+                last_status_write = now_mono
             if snap["last_error"] and snap["last_error"] != last_err:
                 last_err = snap["last_error"]
                 print(f"[{ms_to_iso(int(time.time() * 1000))}] WARN: {last_err}", flush=True)
-            if time.monotonic() - last_report >= 60.0:
-                last_report = time.monotonic()
+            if now_mono - last_report >= 60.0:
+                last_report = now_mono
+                rotate_daemon_log(cache_dir, in_place=True)
                 state_lbl = "connected" if snap["connected"] else ("running" if snap["running"] else "stopped")
                 print(
                     f"[{ms_to_iso(int(time.time() * 1000))}] status={state_lbl} "

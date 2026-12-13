@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List
 
 from core.config import (
     DEFAULT_CACHE_LIMIT,
@@ -16,11 +17,18 @@ from core.config import (
     normalize_symbol,
     parse_intervals_arg,
 )
-from .storage import _atomic_write_json
+from .storage import _atomic_write_json, _candle_write_lock
 
 
 def _watchlist_file_path(cache_dir: str) -> Path:
     return Path(cache_dir) / "state.json"
+
+
+@contextmanager
+def _state_write_lock(cache_dir: str) -> Iterator[None]:
+    """Serialize state.json read-modify-write transactions across TUI, daemon, and MCP."""
+    with _candle_write_lock(_watchlist_file_path(cache_dir)):
+        yield
 
 
 def _discover_cached_symbols(cache_dir: str, market: str) -> List[str]:
@@ -153,4 +161,5 @@ def _save_interactive_state(cache_dir: str, state: Dict[str, Any]) -> None:
         "daemon_mode": bool(state.get("daemon_mode", False)),
         "symbols": state["symbols"],
     }
-    _atomic_write_json(_watchlist_file_path(cache_dir), payload)
+    with _state_write_lock(cache_dir):
+        _atomic_write_json(_watchlist_file_path(cache_dir), payload)

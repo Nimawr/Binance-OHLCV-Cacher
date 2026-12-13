@@ -11,7 +11,8 @@ Read cached OHLCV candlesticks for a symbol and timeframe. Supports full candle 
 | `symbol` | `string` | Yes (unless in path) | — | Trading pair or base asset (e.g. `BTCUSDT` or `BTC`) |
 | `interval` | `string` | No | First saved interval or `"1h"` | Candlestick timeframe (can also be passed in path) |
 | `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
-| `limit` | `integer` | No | All cached (or `100` for `btcpair=1`) | Number of most recent candles to return |
+| `limit` | `integer` | No | All cached (or `100` for `btcpair=1`) | Number of most recent candles to return (applied after `closed_only` filtering) |
+| `closed_only` | `boolean` (`0`/`1`) | No | `0` | If `1`/`true`, return only closed candles |
 | `format` | `string` | No | `"full"` | `"full"` for candle objects; `"compact"` for `[t, o, h, l, c, v]` arrays |
 | `btcpair` | `boolean` (`0`/`1`) | No | `0` | If `1`/`true`, return both `coin_usdt` and `coin_btc` |
 | `vs` | `string` | No | — | Denominator symbol for ratio candles (e.g. `vs=BTCUSDT`) |

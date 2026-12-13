@@ -49,7 +49,8 @@ def sync_ratio_to_cache(
         return None
     ratio_res = _compute_ratio_result(num_res, den_res)
     out_path = _ratio_cache_file_path(cache_dir, market, num_sym, den_sym, iv)
-    _atomic_write_json(out_path, ratio_res)
+    with _candle_write_lock(out_path):
+        _atomic_write_json(out_path, ratio_res)
     return out_path
 
 

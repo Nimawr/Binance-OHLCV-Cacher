@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import stat as _stat
 import threading
+import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+
+_JSON_CACHE_MAX_ENTRIES = 32
+_JSON_CACHE_LOCK = threading.Lock()
+_JSON_CACHE: "OrderedDict[str, Tuple[Tuple[int, int, int], Dict[str, Any]]]" = OrderedDict()
 
 def _interval_filename(interval: str) -> str:
     interval = normalize_interval(interval)
@@ -64,21 +71,65 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
         _publish_staged_json(tmp_path, path)
 
 
+_THREAD_HELD_LOCKS = threading.local()
+
+
 @contextmanager
-def _candle_write_lock(path: Path) -> Iterator[None]:
-    """Serialize read/merge/write transactions across cache writers."""
+def _candle_write_lock(path: Path, timeout_sec: float = 60.0) -> Iterator[None]:
+    """Serialize read/merge/write transactions across cache writers (reentrant per thread)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_name(f".{path.name}.lock").open("a+b") as lock:
+    lock_path = path.with_name(f".{path.name}.lock")
+    held: Dict[str, int] = getattr(_THREAD_HELD_LOCKS, "counts", None)  # type: ignore[assignment]
+    if held is None:
+        held = {}
+        _THREAD_HELD_LOCKS.counts = held
+    key = str(lock_path.resolve())
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+
+    with lock_path.open("a+b") as lock:
+        fd = lock.fileno()
         if os.name == "nt":
             import msvcrt
 
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held.pop(key, None)
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
         else:
             import fcntl
 
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        yield
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held.pop(key, None)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
 
 def _publish_staged_json(staged: Path, path: Path) -> None:
@@ -92,6 +143,8 @@ def _publish_staged_json(staged: Path, path: Path) -> None:
             except (FileExistsError, FileNotFoundError):
                 pass
     os.replace(staged, path)
+    with _JSON_CACHE_LOCK:
+        _JSON_CACHE.pop(os.fspath(path), None)
 
 
 def _recorded_interval(path: Path) -> Optional[str]:
@@ -146,19 +199,51 @@ def _result_with_candles(result: Dict[str, Any], candles: List[Dict[str, Any]]) 
     return {"meta": meta, "candles": candles}
 
 
+def _clone_cache_result(data: Dict[str, Any], limit: Optional[int] = None) -> Dict[str, Any]:
+    candles = data["candles"]
+    if limit is not None and limit > 0 and len(candles) > limit:
+        sliced = [dict(c) for c in candles[-limit:]]
+        return _result_with_candles(data, sliced)
+    return {
+        "meta": dict(data["meta"]),
+        "candles": [dict(c) for c in candles],
+    }
+
+
 def _read_cache_json_file(path: Path, limit: Optional[int] = None) -> Optional[Dict[str, Any]]:
-    if not path.is_file():
+    key = os.fspath(path)
+    try:
+        st = path.stat()
+    except OSError:
+        with _JSON_CACHE_LOCK:
+            _JSON_CACHE.pop(key, None)
         return None
+    if not _stat.S_ISREG(st.st_mode):
+        return None
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    with _JSON_CACHE_LOCK:
+        cached = _JSON_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            _JSON_CACHE.move_to_end(key)
+            return _clone_cache_result(cached[1], limit=limit)
+
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, dict) or "candles" not in data or "meta" not in data:
             return None
-        if limit is not None and limit > 0:
-            return _slice_result(data, limit)
-        return data
+        if not isinstance(data["meta"], dict) or not isinstance(data["candles"], list):
+            return None
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
         return None
+
+    with _JSON_CACHE_LOCK:
+        _JSON_CACHE[key] = (stamp, data)
+        _JSON_CACHE.move_to_end(key)
+        while len(_JSON_CACHE) > _JSON_CACHE_MAX_ENTRIES:
+            _JSON_CACHE.popitem(last=False)
+    return _clone_cache_result(data, limit=limit)
 
 
 def _read_interval_cache(path: Path, interval: str, limit: Optional[int]) -> Optional[Dict[str, Any]]:
@@ -187,6 +272,85 @@ def _read_interval_cache(path: Path, interval: str, limit: Optional[int]) -> Opt
             except OSError:
                 continue
     return None
+
+
+def _read_cache_meta_file(path: Path) -> Optional[Dict[str, Any]]:
+    """Read only the leading `meta` object (first 4 KB) without parsing the candles array."""
+    if not path.is_file():
+        return None
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            prefix = fh.read(4096)
+        if prefix.startswith('{"meta":'):
+            meta, _ = json.JSONDecoder().raw_decode(prefix, len('{"meta":'))
+            if isinstance(meta, dict) and isinstance(meta.get("count"), int) and (
+                meta["count"] == 0 or ("latest_close" in meta and "end_utc" in meta)
+            ):
+                return meta
+    except OSError:
+        return None
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        pass
+    data = _read_cache_json_file(path)
+    if not data or not isinstance(data.get("meta"), dict):
+        return None
+    candles = data.get("candles") or []
+    meta = dict(data["meta"])
+    meta.setdefault("count", len(candles))
+    if candles:
+        last = candles[-1]
+        meta.setdefault("latest_close", last.get("close"))
+        meta.setdefault("end_utc", last.get("datetime_utc") or last.get("open_time_utc"))
+    return meta
+
+
+def _read_interval_meta(path: Path, interval: str) -> Optional[Dict[str, Any]]:
+    interval = normalize_interval(interval)
+    candidates = _interval_cache_candidates(path, interval)
+    if interval == "1m":
+        canonical, transitional = candidates
+        try:
+            if transitional.stat().st_mtime_ns > canonical.stat().st_mtime_ns:
+                candidates = transitional, canonical
+        except OSError:
+            pass
+    for candidate in candidates:
+        meta = _read_cache_meta_file(candidate)
+        if not meta:
+            continue
+        recorded_interval = meta.get("interval")
+        if recorded_interval == interval or (recorded_interval is None and interval not in ("1m", "1M")):
+            return meta
+        if recorded_interval is None:
+            try:
+                if any(entry.name == candidate.name for entry in candidate.parent.iterdir()):
+                    return meta
+            except OSError:
+                continue
+    return None
+
+
+def read_cached_meta(
+    symbol: str,
+    interval: str,
+    market: str = "futures",
+    cache_dir: str = DEFAULT_CACHE_DIR,
+) -> Optional[Dict[str, Any]]:
+    """Read only cached metadata for (market, symbol, interval) without parsing all candles."""
+    path = _cache_file_path(cache_dir, market, symbol, interval)
+    return _read_interval_meta(path, interval)
+
+
+def read_cached_ratio_meta(
+    numerator: str,
+    denominator: str = "BTCUSDT",
+    interval: str = "1h",
+    market: str = "futures",
+    cache_dir: str = DEFAULT_CACHE_DIR,
+) -> Optional[Dict[str, Any]]:
+    """Read only cached metadata for a synthetic ratio file without parsing all candles."""
+    path = _ratio_cache_file_path(cache_dir, market, numerator, denominator, interval)
+    return _read_interval_meta(path, interval)
 
 
 def read_cached_ohlcv(

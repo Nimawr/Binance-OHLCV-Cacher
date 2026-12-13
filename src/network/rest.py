@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -19,12 +23,58 @@ from core.config import (
     parse_time_to_ms,
 )
 
+_SSL_CONTEXT = ssl.create_default_context()
+_HTTP_POOL = threading.local()
+
+
 def _build_opener(proxy: Optional[str]) -> urllib.request.OpenerDirector:
     if proxy:
         return urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy, "https": proxy})
         )
     return urllib.request.build_opener()
+
+
+def _has_active_proxy(proxy: Optional[str]) -> bool:
+    if proxy:
+        return True
+    proxies = urllib.request.getproxies()
+    return bool(proxies.get("https") or proxies.get("http") or proxies.get("all"))
+
+
+def _get_pooled_connection(
+    scheme: str,
+    host: str,
+    port: int,
+    timeout: int,
+) -> http.client.HTTPConnection:
+    conns: Dict[Tuple[str, str, int], http.client.HTTPConnection] = getattr(_HTTP_POOL, "conns", None)  # type: ignore[assignment]
+    if conns is None:
+        conns = {}
+        _HTTP_POOL.conns = conns
+    key = (scheme, host, port)
+    conn = conns.get(key)
+    if conn is None:
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CONTEXT)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conns[key] = conn
+    else:
+        conn.timeout = timeout
+    return conn
+
+
+def _drop_pooled_connection(scheme: str, host: str, port: int) -> None:
+    conns: Optional[Dict[Tuple[str, str, int], http.client.HTTPConnection]] = getattr(_HTTP_POOL, "conns", None)
+    if conns is None:
+        return
+    conn = conns.pop((scheme, host, port), None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _http_get_json(
@@ -35,13 +85,44 @@ def _http_get_json(
 ) -> Any:
     query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
     full_url = f"{url}?{query}"
-    req = urllib.request.Request(
-        full_url,
-        headers={"User-Agent": "ai-agent-binance-ohlcv/2.0", "Accept": "application/json"},
-    )
-    opener = _build_opener(proxy)
-    with opener.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    headers = {
+        "User-Agent": "ai-agent-binance-ohlcv/2.0",
+        "Accept": "application/json",
+        "Connection": "keep-alive",
+    }
+    if _has_active_proxy(proxy):
+        req = urllib.request.Request(full_url, headers=headers)
+        opener = _build_opener(proxy)
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    parsed = urllib.parse.urlsplit(full_url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
+
+    for attempt in range(2):
+        conn = _get_pooled_connection(scheme, host, port, timeout)
+        try:
+            conn.request("GET", target, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+        except (http.client.HTTPException, OSError):
+            _drop_pooled_connection(scheme, host, port)
+            if attempt == 0:
+                continue
+            raise
+
+        if resp.status >= 400:
+            if resp.status >= 500 or resp.will_close:
+                _drop_pooled_connection(scheme, host, port)
+            raise urllib.error.HTTPError(full_url, resp.status, resp.reason, resp.headers, io.BytesIO(body))
+        if resp.will_close:
+            _drop_pooled_connection(scheme, host, port)
+        return json.loads(body.decode("utf-8"))
+
+    raise RuntimeError(f"Failed to fetch {full_url}")
 
 
 def _fetch_batch(

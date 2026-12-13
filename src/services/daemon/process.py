@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from core.config import DEFAULT_CACHE_DIR
-from .state import _is_pid_alive, daemon_log_path, get_daemon_status
+from .state import _is_pid_alive, daemon_log_path, get_daemon_status, rotate_daemon_log
 
 
 def start_daemon_background(args: argparse.Namespace, market_explicit: bool = False) -> int:
@@ -25,6 +25,7 @@ def start_daemon_background(args: argparse.Namespace, market_explicit: bool = Fa
 
     log_file = daemon_log_path(cache_dir)
     log_file.parent.mkdir(parents=True, exist_ok=True)
+    rotate_daemon_log(cache_dir, in_place=False)
 
     cmd = [sys.executable, "-m", "services.daemon", "--cache-dir", cache_dir]
     if market_explicit and getattr(args, "market", None):

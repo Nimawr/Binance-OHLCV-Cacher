@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from core.config import DEFAULT_CACHE_DIR
+
+DAEMON_LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
 
 
 def daemon_pid_path(cache_dir: str = DEFAULT_CACHE_DIR) -> Path:
@@ -20,6 +24,34 @@ def daemon_status_path(cache_dir: str = DEFAULT_CACHE_DIR) -> Path:
 
 def daemon_log_path(cache_dir: str = DEFAULT_CACHE_DIR) -> Path:
     return Path(cache_dir) / "daemon.log"
+
+
+def rotate_daemon_log(
+    cache_dir: str = DEFAULT_CACHE_DIR,
+    max_bytes: int = DAEMON_LOG_MAX_BYTES,
+    *,
+    in_place: bool = False,
+) -> bool:
+    """Rotate daemon.log -> daemon.log.1 when size reaches max_bytes."""
+    log_file = daemon_log_path(cache_dir)
+    try:
+        if not log_file.is_file() or log_file.stat().st_size < max_bytes:
+            return False
+    except OSError:
+        return False
+    backup = log_file.with_name(f"{log_file.name}.1")
+    try:
+        if in_place:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            shutil.copy2(log_file, backup)
+            with open(log_file, "r+b") as fh:
+                fh.truncate(0)
+        else:
+            os.replace(log_file, backup)
+        return True
+    except OSError:
+        return False
 
 
 def tui_pid_path(cache_dir: str = DEFAULT_CACHE_DIR) -> Path:

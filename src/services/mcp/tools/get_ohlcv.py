@@ -8,7 +8,7 @@ from core.cache.storage import _result_with_candles
 from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol, parse_time_to_ms
 from core.formatters import compact_ohlcv_payload
 from ._common import (
-    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_series, read_cached_pair, resolve_closed_only, resolve_market,
+    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_intervals, resolve_closed_only, resolve_market,
 )
 
 DEFAULT_LIMIT = 100
@@ -179,19 +179,21 @@ def run(
     btcpair = bool(args.get("btcpair", False))
     closed_only = resolve_closed_only(args)
     tf_requests = _parse_timeframes(args.get("timeframes"))
+    fetched_by_iv = read_analysis_intervals(
+        symbol=norm_sym,
+        intervals=[iv for iv, _ in tf_requests],
+        market=market,
+        cache_dir=cache_dir,
+        btcpair=btcpair,
+        timeout=timeout,
+        proxy=proxy,
+    )
     timeframes_out: Dict[str, Any] = {}
     for iv, lim in tf_requests:
+        pair = fetched_by_iv[iv]
         if not btcpair:
-            usdt_res = read_analysis_series(
-                symbol=norm_sym,
-                interval=iv,
-                market=market,
-                cache_dir=cache_dir,
-                timeout=timeout,
-                proxy=proxy,
-            )
             timeframes_out[iv] = _format_entry(
-                usdt_res,
+                pair["coin_usdt"],
                 iv,
                 lim,
                 f"No cached candles for {norm_sym} {iv} ({market}).",
@@ -200,15 +202,6 @@ def run(
             )
             continue
 
-        pair = read_cached_pair(
-            symbol=norm_sym,
-            interval=iv,
-            market=market,
-            limit=None,
-            cache_dir=cache_dir,
-            timeout=timeout,
-            proxy=proxy,
-        )
         usdt_entry = _format_entry(
             pair["coin_usdt"],
             iv,

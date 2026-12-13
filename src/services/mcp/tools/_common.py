@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 from itertools import islice
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from core.cache import (
     _load_interactive_state,
@@ -141,3 +142,68 @@ def read_analysis_series(
             # The cached series can still be returned with its existing gap report.
             pass
     return _slice_result(result, limit) if result is not None and limit else result
+
+
+def read_analysis_intervals(
+    *,
+    symbol: str,
+    intervals: Sequence[str],
+    market: str,
+    cache_dir: str,
+    btcpair: bool = False,
+    usdtpair: bool = True,
+    limits: Optional[Dict[str, Optional[int]]] = None,
+    timeout: Optional[int] = None,
+    proxy: Optional[str] = None,
+    max_workers: int = 4,
+) -> Dict[str, Any]:
+    """Read (and repair gapped) series across multiple timeframes concurrently when >1 interval."""
+    norm_sym = normalize_symbol(symbol)
+    unique_ivs = list(dict.fromkeys(intervals))
+
+    def _read_one(iv: str) -> Any:
+        lim = limits.get(iv) if limits is not None else None
+        if btcpair and norm_sym != "BTCUSDT":
+            return read_cached_pair(
+                symbol=norm_sym,
+                interval=iv,
+                market=market,
+                limit=lim,
+                cache_dir=cache_dir,
+                timeout=timeout,
+                proxy=proxy,
+            )
+        if btcpair:
+            return {
+                "coin_usdt": read_analysis_series(
+                    symbol=norm_sym,
+                    interval=iv,
+                    market=market,
+                    cache_dir=cache_dir,
+                    limit=lim,
+                    timeout=timeout,
+                    proxy=proxy,
+                ),
+                "coin_btc": None,
+            }
+        if usdtpair:
+            return {
+                "coin_usdt": read_analysis_series(
+                    symbol=norm_sym,
+                    interval=iv,
+                    market=market,
+                    cache_dir=cache_dir,
+                    limit=lim,
+                    timeout=timeout,
+                    proxy=proxy,
+                )
+            }
+        return {}
+
+    if len(unique_ivs) <= 1 or timeout is None:
+        return {iv: _read_one(iv) for iv in unique_ivs}
+
+    workers = min(max_workers, len(unique_ivs))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ohlcv-mcp-repair") as pool:
+        futures = {iv: pool.submit(_read_one, iv) for iv in unique_ivs}
+        return {iv: futures[iv].result() for iv in unique_ivs}

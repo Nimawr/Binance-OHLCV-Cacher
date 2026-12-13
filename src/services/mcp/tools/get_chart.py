@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, normalize_interval, normalize_symbol, parse_time_to_ms
 from services.chart import SUB_PANE_HEIGHT, render_grid_png
 from services.indicators import compute_custom_indicators, parse_indicator_spec
-from ._common import CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_series, read_cached_pair, resolve_closed_only, resolve_market
+from ._common import CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_intervals, resolve_closed_only, resolve_market
 
 DEFAULT_LIMIT = 100
 DEFAULT_WIDTH = 1280
@@ -577,18 +577,21 @@ def run(
     pairs = ["usdt", "btc"] if both_pairs else ["usdt" if usdtpair else "btc"]
     unavailable: List[Dict[str, str]] = []
     available: Dict[str, List[Tuple[str, Dict[str, Any], str]]] = {}
+    read_limits = {iv: _warmup_limit(specs_by_iv.get(iv), limit) for iv in target_ivs}
+    fetched_by_iv = read_analysis_intervals(
+        symbol=norm_sym,
+        intervals=target_ivs,
+        market=market,
+        cache_dir=cache_dir,
+        btcpair=btcpair,
+        usdtpair=usdtpair,
+        limits={iv: None if closed_only else read_limits[iv] for iv in target_ivs},
+        timeout=timeout,
+        proxy=proxy,
+    )
     for iv in target_ivs:
-        read_limit = _warmup_limit(specs_by_iv.get(iv), limit)
-        read_options = {
-            "symbol": norm_sym, "interval": iv, "market": market, "cache_dir": cache_dir,
-            "limit": None if closed_only else read_limit, "timeout": timeout, "proxy": proxy,
-        }
-        if btcpair and norm_sym != "BTCUSDT":
-            series = read_cached_pair(**read_options)
-        elif usdtpair:
-            series = {"coin_usdt": read_analysis_series(**read_options)}
-        else:
-            series = {}
+        read_limit = read_limits[iv]
+        series = fetched_by_iv[iv]
         for pair in pairs:
             if pair == "btc" and norm_sym == "BTCUSDT":
                 unavailable.append({
