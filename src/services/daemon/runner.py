@@ -78,7 +78,7 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
             "ws_enabled": bool(st.get("ws_enabled", True)),
             "daemon_mode": bool(st.get("daemon_mode", False)),
             "timeout": int(getattr(args, "timeout", 15)),
-            "proxy": getattr(args, "proxy", None),
+            "proxy": st.get("proxy"),
         }
 
     stop_requested = False

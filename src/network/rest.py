@@ -22,24 +22,23 @@ from core.config import (
     normalize_symbol,
     parse_time_to_ms,
 )
+from network.proxy import resolve_http_proxy
 
 _SSL_CONTEXT = ssl.create_default_context()
 _HTTP_POOL = threading.local()
 
 
 def _build_opener(proxy: Optional[str]) -> urllib.request.OpenerDirector:
-    if proxy:
+    effective_proxy = resolve_http_proxy(proxy)
+    if effective_proxy:
         return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            urllib.request.ProxyHandler({"http": effective_proxy, "https": effective_proxy})
         )
     return urllib.request.build_opener()
 
 
 def _has_active_proxy(proxy: Optional[str]) -> bool:
-    if proxy:
-        return True
-    proxies = urllib.request.getproxies()
-    return bool(proxies.get("https") or proxies.get("http") or proxies.get("all"))
+    return resolve_http_proxy(proxy) is not None
 
 
 def _get_pooled_connection(
@@ -91,7 +90,9 @@ def _http_get_json(
         "Connection": "keep-alive",
     }
     if _has_active_proxy(proxy):
-        req = urllib.request.Request(full_url, headers=headers)
+        proxy_headers = dict(headers)
+        proxy_headers["Connection"] = "close"
+        req = urllib.request.Request(full_url, headers=proxy_headers)
         opener = _build_opener(proxy)
         with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))

@@ -56,5 +56,5 @@ class _LocalApiContext:
             "cache_dir": self.cache_dir,
             "cache_limit": int(st.get("cache_limit", getattr(self.args, "cache_limit", DEFAULT_CACHE_LIMIT))),
             "timeout": self.timeout,
-            "proxy": self.proxy,
+            "proxy": st.get("proxy"),
         }

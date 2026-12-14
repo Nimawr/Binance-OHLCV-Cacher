@@ -13,6 +13,7 @@ from core.cache import (
     repair_watchlist_gaps,
 )
 from core.config import parse_intervals_arg, utc_iso_to_local
+from network.proxy import get_system_http_proxy, normalize_proxy_url
 from services.daemon import (
     get_daemon_status,
     read_daemon_live_status,
@@ -134,6 +135,10 @@ class _SettingsMixin:
         )
         if self.proxy:
             cfg_line += f" {DIM}•{RESET} {DIM}Proxy:{RESET} {BRIGHT_CYAN}{self.proxy}{RESET}"
+        else:
+            sys_proxy = get_system_http_proxy()
+            if sys_proxy:
+                cfg_line += f" {DIM}•{RESET} {DIM}Proxy:{RESET} {DIM}{sys_proxy} (sys){RESET}"
 
         border_w = self._box_inner_width() + 4
         sec_title = "Status"
@@ -333,7 +338,11 @@ class _SettingsMixin:
         mkt = params["market"]
         mkt_val = _C.wrap(mkt, BRIGHT_GREEN if mkt == "futures" else BRIGHT_CYAN, BOLD)
         tf_val = _C.wrap(",".join(params["intervals"]), YELLOW)
-        proxy_val = _C.wrap(self.proxy, BRIGHT_CYAN) if self.proxy else _C.wrap("(none)", DIM)
+        if self.proxy:
+            proxy_val = _C.wrap(self.proxy, BRIGHT_CYAN)
+        else:
+            sys_proxy = get_system_http_proxy()
+            proxy_val = _C.wrap(f"Auto ({sys_proxy})", DIM) if sys_proxy else _C.wrap("(none)", DIM)
         return [
             ("bg_toggle", bg_label, bg_hint),
             ("auto_start", f"Auto-Start on Launch: {auto_val}", "Start WebSocket sync automatically when CLI opens"),
@@ -671,7 +680,7 @@ class _SettingsMixin:
             intervals=",".join(params["intervals"]),
             cache_dir=self.cache_dir,
             cache_limit=params["cache_limit"],
-            proxy=self.proxy,
+            proxy=None,
             timeout=self.timeout,
         )
         return start_daemon_background(ns, market_explicit=True) == 0
@@ -742,18 +751,30 @@ class _SettingsMixin:
             elif choice == "proxy":
                 _clear_screen()
                 self._render_status_header("Home  ›  Settings  ›  Connection  ›  HTTP Proxy")
-                print(f"\n  {DIM}Current: {self.proxy or '(none)'}{RESET}")
-                print(f"  {DIM}Enter URL (e.g. http://127.0.0.1:7890) or 'off' to clear.{RESET}\n")
+                sys_proxy = get_system_http_proxy()
+                cur_label = self.proxy or (f"Auto ({sys_proxy})" if sys_proxy else "(none)")
+                print(f"\n  {DIM}Current: {cur_label}{RESET}")
+                print(f"  {DIM}Enter URL (e.g. http://127.0.0.1:12334 or 127.0.0.1:12334) or 'off' to clear.{RESET}\n")
                 try:
                     raw = input(f"  {BRIGHT_CYAN}Proxy:{RESET} ").strip()
                     if raw.lower() in ("off", "none", "clear"):
-                        self.proxy = None
+                        with self._state_lock:
+                            self.state["proxy"] = None
+                            self.proxy = None
+                            self._save()
                         print(f"  {GREEN}Proxy cleared.{RESET}")
                         _pause()
                     elif raw:
-                        self.proxy = raw
+                        normalized = normalize_proxy_url(raw)
+                        with self._state_lock:
+                            self.state["proxy"] = normalized
+                            self.proxy = normalized
+                            self._save()
                         print(f"  {GREEN}Proxy set to:{RESET} {self.proxy}")
                         _pause()
+                except ValueError as exc:
+                    print(f"  {RED}[ERROR] {exc}{RESET}")
+                    _pause()
                 except (KeyboardInterrupt, EOFError):
                     pass
 

@@ -17,6 +17,7 @@ from core.config import (
     normalize_symbol,
     parse_intervals_arg,
 )
+from network.proxy import normalize_proxy_url
 from .storage import _atomic_write_json, _candle_write_lock
 
 
@@ -90,6 +91,13 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
                     mcp_port = 8081
                 if not (1 <= mcp_port <= 65535):
                     mcp_port = 8081
+                raw_proxy = getattr(args, "proxy", None)
+                if not raw_proxy:
+                    raw_proxy = data.get("proxy")
+                try:
+                    proxy = normalize_proxy_url(raw_proxy)
+                except ValueError:
+                    proxy = None
                 return {
                     "market": market,
                     "intervals": intervals,
@@ -105,6 +113,7 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
                     "mcp_enabled": bool(data.get("mcp_enabled", False)),
                     "ws_enabled": bool(data.get("ws_enabled", True)),
                     "daemon_mode": bool(data.get("daemon_mode", False)),
+                    "proxy": proxy,
                     "symbols": symbols,
                 }
         except Exception:
@@ -121,6 +130,10 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
 
     symbols = _discover_cached_symbols(cache_dir, market)
     intervals = list(parse_intervals_arg(args.intervals))
+    try:
+        default_proxy = normalize_proxy_url(getattr(args, "proxy", None))
+    except ValueError:
+        default_proxy = None
     state = {
         "market": market,
         "intervals": intervals,
@@ -136,6 +149,7 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
         "mcp_enabled": False,
         "ws_enabled": True,
         "daemon_mode": False,
+        "proxy": default_proxy,
         "symbols": symbols,
     }
     _save_interactive_state(cache_dir, state)
@@ -159,6 +173,7 @@ def _save_interactive_state(cache_dir: str, state: Dict[str, Any]) -> None:
         "mcp_enabled": bool(state.get("mcp_enabled", False)),
         "ws_enabled": bool(state.get("ws_enabled", True)),
         "daemon_mode": bool(state.get("daemon_mode", False)),
+        "proxy": state.get("proxy") or None,
         "symbols": state["symbols"],
     }
     with _state_write_lock(cache_dir):

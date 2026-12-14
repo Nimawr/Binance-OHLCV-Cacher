@@ -10,8 +10,9 @@ import ssl
 import struct
 import time
 import urllib.parse
-import urllib.request
 from typing import Optional
+
+from network.proxy import resolve_http_proxy
 
 
 class _MiniWebSocket:
@@ -26,10 +27,7 @@ class _MiniWebSocket:
 
     @classmethod
     def _resolve_proxy(cls, proxy: Optional[str]) -> Optional[str]:
-        if proxy:
-            return proxy
-        proxies = urllib.request.getproxies()
-        return proxies.get("https") or proxies.get("http") or proxies.get("all")
+        return resolve_http_proxy(proxy)
 
     @classmethod
     def connect(
@@ -42,41 +40,52 @@ class _MiniWebSocket:
     ) -> "_MiniWebSocket":
         effective_proxy = cls._resolve_proxy(proxy)
         if effective_proxy:
-            parsed = urllib.parse.urlparse(effective_proxy)
-            if parsed.scheme and parsed.scheme.lower().startswith("socks"):
-                raise ConnectionError(
-                    f"System proxy '{effective_proxy}' is SOCKS; set an HTTP proxy in Settings -> HTTP Proxy for WebSocket."
-                )
+            parsed = urllib.parse.urlsplit(effective_proxy)
             p_host = parsed.hostname
-            p_port = parsed.port or 8080
+            p_port = parsed.port or (443 if parsed.scheme == "https" else 8080)
             if not p_host:
                 raise ValueError(f"Invalid proxy URL: {effective_proxy}")
             raw_sock = socket.create_connection((p_host, p_port), timeout=timeout)
-            connect_hdrs = [
-                f"CONNECT {host}:{port} HTTP/1.1",
-                f"Host: {host}:{port}",
-            ]
-            if parsed.username is not None:
-                creds = f"{urllib.parse.unquote(parsed.username)}:{urllib.parse.unquote(parsed.password or '')}"
-                b64 = base64.b64encode(creds.encode("utf-8")).decode("ascii")
-                connect_hdrs.append(f"Proxy-Authorization: Basic {b64}")
-            raw_sock.sendall(("\r\n".join(connect_hdrs) + "\r\n\r\n").encode("ascii"))
-            resp_buf = bytearray()
-            while b"\r\n\r\n" not in resp_buf:
-                chunk = raw_sock.recv(4096)
-                if not chunk:
+            try:
+                if parsed.scheme == "https":
+                    raw_sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=p_host)
+                connect_hdrs = [
+                    f"CONNECT {host}:{port} HTTP/1.1",
+                    f"Host: {host}:{port}",
+                ]
+                if parsed.username is not None:
+                    creds = f"{urllib.parse.unquote(parsed.username)}:{urllib.parse.unquote(parsed.password or '')}"
+                    b64 = base64.b64encode(creds.encode("utf-8")).decode("ascii")
+                    connect_hdrs.append(f"Proxy-Authorization: Basic {b64}")
+                raw_sock.sendall(("\r\n".join(connect_hdrs) + "\r\n\r\n").encode("ascii"))
+                resp_buf = bytearray()
+                while b"\r\n\r\n" not in resp_buf:
+                    chunk = raw_sock.recv(4096)
+                    if not chunk:
+                        raise ConnectionError("Proxy closed connection during CONNECT.")
+                    resp_buf.extend(chunk)
+                status_line = resp_buf.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
+                parts = status_line.split()
+                if len(parts) < 2 or parts[1] != "200":
+                    raise ConnectionError(f"Proxy CONNECT failed: {status_line}")
+            except Exception:
+                try:
                     raw_sock.close()
-                    raise ConnectionError("Proxy closed connection during CONNECT.")
-                resp_buf.extend(chunk)
-            status_line = resp_buf.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
-            if " 200 " not in status_line:
-                raw_sock.close()
-                raise ConnectionError(f"Proxy CONNECT failed: {status_line}")
+                except Exception:
+                    pass
+                raise
         else:
             raw_sock = socket.create_connection((host, port), timeout=timeout)
 
         ctx = ssl.create_default_context()
-        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        try:
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+            raise
         tls_sock.settimeout(timeout)
 
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")

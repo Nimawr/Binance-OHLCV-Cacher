@@ -437,6 +437,7 @@ class _BackgroundSyncManager:
                             if st is not None:
                                 self._written_stamps[(market, sym, iv)] = st
                     next_cache_check = 0.0
+                    backoff = 2.0
                     active_config = config
 
                 if not pairs:

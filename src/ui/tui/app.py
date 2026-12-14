@@ -47,11 +47,11 @@ class _InteractiveShell(_WidgetsMixin, _WatchlistMixin, _SettingsMixin):
         self.market_explicit = market_explicit
         self.cache_dir = args.cache_dir
         self.timeout = args.timeout
-        self.proxy = args.proxy
         self._started_at = time.monotonic()
         self._state_lock = threading.RLock()
         self._state_path = Path(self.cache_dir) / "state.json"
         self.state = _load_interactive_state(self.cache_dir, args, market_explicit)
+        self.proxy = self.state.get("proxy")
         try:
             self._state_mtime = self._state_path.stat().st_mtime if self._state_path.is_file() else 0.0
         except OSError:
@@ -151,6 +151,7 @@ class _InteractiveShell(_WidgetsMixin, _WatchlistMixin, _SettingsMixin):
             if mtime != self._state_mtime:
                 self.state = _load_interactive_state(self.cache_dir, self.args, self.market_explicit)
                 self.cache_limit = int(self.state.get("cache_limit", self.args.cache_limit))
+                self.proxy = self.state.get("proxy")
                 self._state_mtime = mtime
 
     def _sync_params(self) -> Dict[str, Any]:
@@ -169,7 +170,7 @@ class _InteractiveShell(_WidgetsMixin, _WatchlistMixin, _SettingsMixin):
                 "api_port": int(self.state.get("api_port", 8080)),
                 "mcp_port": int(self.state.get("mcp_port", DEFAULT_MCP_PORT)),
                 "timeout": self.timeout,
-                "proxy": self.proxy,
+                "proxy": self.state.get("proxy"),
             }
 
     def _save(self) -> None:
