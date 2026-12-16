@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 
 # Official public endpoints (data-api.binance.vision avoids geo-blocking for Spot market data)
 SPOT_ENDPOINTS = [
@@ -45,6 +45,15 @@ DEFAULT_CACHE_DIR = "data"
 DEFAULT_CACHE_LIMIT = 300
 
 COMMON_QUOTES = ("USDT", "USDC", "FDUSD", "BUSD", "BTC", "ETH", "BNB", "EUR", "TRY")
+MACRO_SYMBOLS = frozenset({"BTC.D", "USDT.D", "ETH.D", "TOTAL", "TOTAL2", "TOTAL3", "OTHERS", "OTHERS.D"})
+
+
+def is_macro_symbol(symbol: str) -> bool:
+    """Return True if normalized symbol is a TradingView CRYPTOCAP macro index (e.g. BTC.D, ETH.D, TOTAL3)."""
+    sym = symbol.strip().upper()
+    if sym.startswith("CRYPTOCAP:"):
+        sym = sym[len("CRYPTOCAP:"):]
+    return sym in MACRO_SYMBOLS or sym.endswith(".D")
 
 
 def _has_known_quote(symbol: str) -> bool:
@@ -59,10 +68,14 @@ def _round_sig(value: float, sig: int = 8) -> float:
 
 
 def normalize_symbol(raw_symbol: str) -> str:
-    """Normalize inputs like 'btc/usdt', 'SOL-USDT', or 'SOL' to Binance format ('SOLUSDT')."""
+    """Normalize inputs like 'btc/usdt', 'SOL-USDT', or 'SOL' to Binance format ('SOLUSDT'), preserving macro indices."""
     symbol = raw_symbol.strip().upper().replace("/", "").replace("-", "").replace("_", "")
+    if symbol.startswith("CRYPTOCAP:"):
+        symbol = symbol[len("CRYPTOCAP:"):]
     if not symbol:
         raise ValueError("Symbol cannot be empty.")
+    if is_macro_symbol(symbol):
+        return symbol
     if not _has_known_quote(symbol):
         symbol = f"{symbol}USDT"
     return symbol

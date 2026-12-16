@@ -73,6 +73,11 @@ class _BackgroundSyncManager:
         self.connected_since: Optional[float] = None
         self.last_sync_utc: Optional[str] = None
         self.last_error: Optional[str] = None
+        self._macro_thread: Optional[threading.Thread] = None
+        self.macro_connected = False
+        self.macro_connected_since: Optional[float] = None
+        self.macro_messages = 0
+        self.macro_last_error: Optional[str] = None
 
     def _emit_ws_event(self) -> None:
         if self._on_ws_event is not None:
@@ -166,6 +171,12 @@ class _BackgroundSyncManager:
                 name="ohlcv-ws-sync",
             )
             self._thread.start()
+            self._macro_thread = threading.Thread(
+                target=self._macro_loop,
+                daemon=True,
+                name="ohlcv-macro-sync",
+            )
+            self._macro_thread.start()
             return True
 
     def stop(self) -> bool:
@@ -174,12 +185,17 @@ class _BackgroundSyncManager:
                 return False
             self._stop_event.set()
             thread = self._thread
+            macro_thread = self._macro_thread
         if thread and thread.is_alive():
             thread.join(timeout=3.0)
+        if macro_thread and macro_thread.is_alive():
+            macro_thread.join(timeout=3.0)
         with self._lock:
             self.running = False
             self.connected = False
             self.connected_since = None
+            self.macro_connected = False
+            self.macro_connected_since = None
             self._live_ticks.clear()
             self._cache_repairs.clear()
             self._cache_repair_errors.clear()
@@ -503,7 +519,8 @@ class _BackgroundSyncManager:
                     dirty.clear()
                     self._flushed_closed_ts.clear()
                     with self._lock:
-                        self._mem_candles.clear()
+                        for mem_key in [k for k in self._mem_candles if k[0] != "macro"]:
+                            del self._mem_candles[mem_key]
                         self._mem_ratios.clear()
                     clear_json_cache()
                     gc.collect()
@@ -632,4 +649,179 @@ class _BackgroundSyncManager:
                 "last_error": self.last_error,
                 "cache_repairs": sorted(self._cache_repairs),
                 "cache_repair_errors": dict(self._cache_repair_errors),
+                "macro_connected": self.macro_connected,
+                "macro_uptime_sec": (
+                    max(0.0, time.monotonic() - self.macro_connected_since)
+                    if self.macro_connected and self.macro_connected_since is not None
+                    else None
+                ),
+                "macro_messages": self.macro_messages,
+                "macro_last_error": self.macro_last_error,
             }
+
+    # ------------------------------------------------------------------
+    # Macro (CRYPTOCAP via TradingView) live sync
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _macro_config(params: Dict[str, Any]) -> Tuple[Any, ...]:
+        from network.tradingview import macro_symbols_for
+
+        raw_syms = params.get("macro_symbols")
+        syms = tuple(dict.fromkeys(raw_syms if raw_syms is not None else macro_symbols_for(params["cache_dir"])))
+        return (
+            bool(params.get("macro_sync", True)),
+            syms,
+            tuple(dict.fromkeys(normalize_interval(iv) for iv in params["intervals"])),
+            params["cache_dir"],
+            params["cache_limit"],
+            params.get("proxy"),
+        )
+
+    def _macro_publish(self, sym: str, iv: str, candles: List[Dict[str, Any]]) -> None:
+        if not candles:
+            return
+        now_ms = int(time.time() * 1000)
+        last = candles[-1]
+        with self._lock:
+            self.macro_messages += 1
+            self._mem_candles[("macro", sym, iv)] = {
+                "meta": {"exchange": "cryptocap", "market": "macro", "symbol": sym, "interval": iv},
+                "candles": list(candles),
+            }
+            self._live_ticks[("macro", sym, iv)] = {
+                "close": last["close"],
+                "updated_at_ms": now_ms,
+                "count": len(candles),
+            }
+        self._emit_ws_event()
+        if self._on_live_tick is not None:
+            try:
+                self._on_live_tick("macro", sym, iv, last["close"], now_ms)
+            except Exception:
+                pass
+
+    def _macro_loop(self) -> None:
+        from core.cache.storage import write_historical_chunks
+        from network.tradingview import TvMacroStream, macro_symbols_for, tv_resolution
+        from .cache_repair import macro_bars_needed
+
+        backoff = 3.0
+        while not self._stop_event.is_set():
+            params = self._get_sync_params()
+            cfg = self._macro_config(params)
+            if not cfg[0]:
+                with self._lock:
+                    self.macro_connected = False
+                    self.macro_connected_since = None
+                    for k in [k for k in self._live_ticks if k[0] == "macro"]:
+                        del self._live_ticks[k]
+                self._stop_event.wait(timeout=2.0)
+                continue
+
+            cache_dir = params["cache_dir"]
+            cache_limit = int(params["cache_limit"])
+            compress = bool(params.get("compress_history", True))
+            symbols = list(cfg[1])
+            intervals = [iv for iv in cfg[2] if tv_resolution(iv) is not None]
+            if not symbols or not intervals:
+                self._stop_event.wait(timeout=2.0)
+                continue
+            mem: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+            pairs: List[Tuple[str, str, int]] = []
+            try:
+                for sym in symbols:
+                    for iv in intervals:
+                        cached = read_cached_ohlcv(
+                            sym, iv, market="macro", cache_dir=cache_dir,
+                            limit=cache_limit if cache_limit > 0 else None,
+                        )
+                        if cached and cached.get("candles"):
+                            mem[(sym, iv)] = list(cached["candles"])
+                            closed = [c for c in cached["candles"] if c.get("is_closed")]
+                            if closed:
+                                self._flushed_closed_ts[("macro", sym, iv)] = int(closed[-1]["timestamp"])
+                        pairs.append((sym, iv, macro_bars_needed(cache_dir, sym, iv, cache_limit)))
+            except Exception as exc:
+                with self._lock:
+                    self.macro_last_error = f"Macro: {exc}"
+                self._stop_event.wait(timeout=backoff)
+                continue
+
+            def _merge(sym: str, iv: str, incoming: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                by_ts = {int(c["timestamp"]): c for c in mem.get((sym, iv), [])}
+                for c in incoming:
+                    by_ts[int(c["timestamp"])] = c
+                ordered = sorted(by_ts)
+                for ts in ordered[:-1]:
+                    if not by_ts[ts].get("is_closed"):
+                        by_ts[ts] = {**by_ts[ts], "is_closed": True}
+                merged = [by_ts[ts] for ts in ordered]
+                if cache_limit > 0 and len(merged) > cache_limit:
+                    merged = merged[-cache_limit:]
+                mem[(sym, iv)] = merged
+                return merged
+
+            def _flush_closed(sym: str, iv: str, merged: List[Dict[str, Any]], incoming: List[Dict[str, Any]]) -> None:
+                key = ("macro", sym, iv)
+                last_flushed = self._flushed_closed_ts.get(key, -1)
+                by_ts = {int(c["timestamp"]): c for c in merged}
+                for c in incoming:
+                    by_ts.setdefault(int(c["timestamp"]), c)
+                new_closed = [
+                    by_ts[ts] for ts in sorted(by_ts)
+                    if by_ts[ts].get("is_closed") and ts > last_flushed
+                ]
+                if new_closed:
+                    write_historical_chunks(sym, iv, "macro", cache_dir, new_closed, compress=compress)
+                    self._flushed_closed_ts[key] = int(new_closed[-1]["timestamp"])
+                    with self._lock:
+                        self.cycles += 1
+                        self.last_sync_utc = ms_to_iso(int(time.time() * 1000))
+
+            def on_history(sym: str, iv: str, candles: List[Dict[str, Any]]) -> None:
+                closed = [c for c in candles if c.get("is_closed")]
+                if closed:
+                    # Full history merge: fills tail + recent internal gaps (up to 5000 bars)
+                    write_historical_chunks(sym, iv, "macro", cache_dir, closed, compress=compress)
+                    key = ("macro", sym, iv)
+                    self._flushed_closed_ts[key] = max(
+                        self._flushed_closed_ts.get(key, -1), int(closed[-1]["timestamp"]),
+                    )
+                merged = _merge(sym, iv, candles)
+                self._macro_publish(sym, iv, merged)
+
+            def on_update(sym: str, iv: str, candles: List[Dict[str, Any]]) -> None:
+                merged = _merge(sym, iv, candles)
+                _flush_closed(sym, iv, merged, candles)
+                self._macro_publish(sym, iv, merged)
+
+            def _still_valid() -> bool:
+                return self._macro_config(self._get_sync_params()) == cfg
+
+            stream = TvMacroStream(
+                pairs, on_history, on_update, self._stop_event,
+                timeout=int(params.get("timeout", 15)), proxy=params.get("proxy"),
+                should_continue=_still_valid,
+            )
+            try:
+                with self._lock:
+                    self.macro_connected = True
+                    self.macro_connected_since = time.monotonic()
+                    self.macro_last_error = None
+                self._emit_ws_event()
+                stream.run()
+                backoff = 3.0
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    with self._lock:
+                        self.macro_connected = False
+                        self.macro_connected_since = None
+                        self.macro_last_error = f"Macro: {exc}"
+                    self._emit_ws_event()
+                    self._stop_event.wait(timeout=backoff)
+                    backoff = min(30.0, backoff * 1.5)
+            finally:
+                with self._lock:
+                    self.macro_connected = False
+                    self.macro_connected_since = None

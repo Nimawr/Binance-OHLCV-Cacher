@@ -434,9 +434,10 @@ def read_cached_meta(
     manifest_path = _manifest_file_path(cache_dir, market, symbol, interval)
     manifest = _read_manifest_file(manifest_path)
     if manifest:
+        mkt = market.strip().lower()
         merged = {
-            "exchange": "binance",
-            "market": market.strip().lower(),
+            "exchange": "cryptocap" if mkt == "macro" else "binance",
+            "market": mkt,
             "symbol": normalize_symbol(symbol),
             "interval": normalize_interval(interval),
             "count": int(manifest.get("total_count", 0)),
@@ -560,9 +561,10 @@ def _read_partitioned_ohlcv(
     if limit is not None and limit > 0 and len(ordered) > limit:
         ordered = ordered[-limit:]
 
+    mkt = market.strip().lower()
     base_meta = dict(last_chunk_meta) if last_chunk_meta else {
-        "exchange": "binance",
-        "market": market.strip().lower(),
+        "exchange": "cryptocap" if mkt == "macro" else "binance",
+        "market": mkt,
         "endpoint": manifest.get("endpoint", "cache"),
         "symbol": normalize_symbol(symbol),
         "interval": normalize_interval(interval),
@@ -654,7 +656,7 @@ def write_historical_chunks(
             filename = f"{key}{ext}"
             out_path = part_dir / filename
             chunk_meta = {
-                "exchange": "binance",
+                "exchange": "cryptocap" if mkt == "macro" else "binance",
                 "symbol": norm_sym,
                 "interval": norm_iv,
                 "market": mkt,

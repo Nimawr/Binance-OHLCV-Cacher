@@ -37,6 +37,7 @@ class _MiniWebSocket:
         path: str,
         timeout: int = 15,
         proxy: Optional[str] = None,
+        origin: str = "https://www.binance.com",
     ) -> "_MiniWebSocket":
         effective_proxy = cls._resolve_proxy(proxy)
         if effective_proxy:
@@ -97,7 +98,7 @@ class _MiniWebSocket:
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {ws_key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
-            f"Origin: https://www.binance.com\r\n"
+            f"Origin: {origin}\r\n"
             f"User-Agent: ai-agent-binance-ohlcv/2.0\r\n\r\n"
         )
         tls_sock.sendall(req.encode("ascii"))

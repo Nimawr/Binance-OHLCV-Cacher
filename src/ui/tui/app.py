@@ -175,6 +175,7 @@ class _InteractiveShell(_WidgetsMixin, _WatchlistMixin, _SettingsMixin):
             ratio_enabled = bool(self.state.get("cache_ratio", True)) and has_btc
             return {
                 "symbols": symbols,
+                "macro_symbols": list(self.state.get("macro_symbols") or []),
                 "intervals": list(self.state["intervals"]),
                 "market": self.state["market"],
                 "cache_ratio": ratio_enabled,
@@ -183,6 +184,7 @@ class _InteractiveShell(_WidgetsMixin, _WatchlistMixin, _SettingsMixin):
                 "history_depth": str(self.state.get("history_depth", self.cache_limit)),
                 "use_archive_downloads": bool(self.state.get("use_archive_downloads", True)),
                 "compress_history": bool(self.state.get("compress_history", True)),
+                "macro_sync": bool(self.state.get("macro_sync", True)),
                 "api_port": int(self.state.get("api_port", 8080)),
                 "mcp_port": int(self.state.get("mcp_port", DEFAULT_MCP_PORT)),
                 "watchlist_show_chg": bool(self.state.get("watchlist_show_chg", True)),

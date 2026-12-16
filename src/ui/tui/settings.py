@@ -335,6 +335,7 @@ class _SettingsMixin:
         lim_txt = str(cur_limit)
         use_archive = bool(self.state.get("use_archive_downloads", True))
         compress_hist = bool(self.state.get("compress_history", True))
+        macro_sync = bool(self.state.get("macro_sync", True))
         stats = get_cache_stats(self.cache_dir, market=params["market"], watchlist_symbols=params["symbols"])
         cache_txt = format_bytes(stats.get("market_bytes", 0))
 
@@ -342,6 +343,7 @@ class _SettingsMixin:
             ("connection", f"{self._status_dot(ws_on)} Connection {DIM}›{RESET}", "WebSocket stream, auto-start, HTTP proxy"),
             ("local_api", f"{self._status_dot(api_on)} Local API (:{shown_port}) {DIM}›{RESET}", "Start/stop local REST API server & configure port"),
             ("mcp_server", f"{self._status_dot(mcp_on)} MCP Server (:{shown_mcp_port}) {DIM}›{RESET}", "Start/stop local MCP HTTP server & configure port"),
+            ("macro_sync", f"{self._status_dot(macro_sync)} CRYPTOCAP Sync", "Stream & repair macro indices from TradingView"),
             ("historical", f"Cache & History ({cache_txt}) {DIM}›{RESET}", f"RAM ({lim_txt}) • Inventory, backfill, prune, BTC pair, gaps"),
             ("general", f"General {DIM}›{RESET}", f"{params['market']} • Timeframes • Refresh ({rf_txt}) • Monitor, Watchlist"),
             ("back", "Back", "Return to Main Menu"),
@@ -1444,7 +1446,7 @@ class _SettingsMixin:
                 initial_index=last,
                 use_ui_refresh=True,
                 section_headers={"connection": "Network & Services", "historical": "Data & Interface"},
-                separator_after_keys=["mcp_server", "general"],
+                separator_after_keys=["macro_sync", "general"],
                 boxed_sections=False,
                 subtitle="Configure connections, local servers, cache, and UI",
             )
@@ -1461,6 +1463,10 @@ class _SettingsMixin:
                 res = self._submenu_settings_local_api()
             elif choice == "mcp_server":
                 res = self._submenu_settings_mcp()
+            elif choice == "macro_sync":
+                with self._state_lock:
+                    self.state["macro_sync"] = not bool(self.state.get("macro_sync", True))
+                    self._save()
             elif choice == "historical":
                 res = self._submenu_storage_historical()
             elif choice == "general":

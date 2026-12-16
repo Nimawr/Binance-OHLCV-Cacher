@@ -25,7 +25,8 @@ from core.cache import (
     resolve_history_target_ms,
     sync_watchlist,
 )
-from core.config import _interval_to_ms, ms_to_local, normalize_symbol
+from core.cache.state import _discover_cached_symbols
+from core.config import MACRO_SYMBOLS, _interval_to_ms, is_macro_symbol, ms_to_local, normalize_symbol
 from core.formatters import _format_watch_line
 from services.daemon import read_daemon_live_status
 from services.daemon.live import read_watchlist_ticks, watchlist_listener
@@ -55,6 +56,38 @@ from .terminal import (
 class _WatchlistMixin:
     """Watchlist views and coin inspection actions for _InteractiveShell."""
 
+    def _symbol_market(self, sym: str, default_market: str) -> str:
+        if (
+            is_macro_symbol(sym)
+            or sym in (self.state.get("macro_symbols") or ())
+            or (Path(self.cache_dir) / "macro" / sym).is_dir()
+        ):
+            return "macro"
+        return default_market
+
+    @staticmethod
+    def _format_macro_value(sym: str, val: float) -> str:
+        av = abs(val)
+        if av >= 1_000_000_000_000:
+            return f"{val / 1_000_000_000_000:.2f}T"
+        if av >= 1_000_000_000:
+            return f"{val / 1_000_000_000:.2f}B"
+        if av >= 1_000_000:
+            return f"{val / 1_000_000:.2f}M"
+        if sym.endswith(".D"):
+            return f"{val:.2f}%"
+        return f"{val:.2f}"
+
+    def _all_watchlist_symbols(self, params: Dict[str, Any]) -> List[str]:
+        symbols = list(params.get("symbols") or [])
+        macro_syms = params.get("macro_symbols")
+        if macro_syms is None:
+            macro_syms = _discover_cached_symbols(self.cache_dir, "macro")
+        for ms in macro_syms:
+            if ms not in symbols:
+                symbols.append(ms)
+        return symbols
+
     @staticmethod
     def _pending_intervals_for_symbol(
         market: str,
@@ -77,19 +110,20 @@ class _WatchlistMixin:
     def _watchlist_cache_rows(self, params: Dict[str, Any]) -> Dict[str, Any]:
         market = params["market"]
         rows = {}
-        for sym in params["symbols"]:
+        for sym in self._all_watchlist_symbols(params):
+            row_market = self._symbol_market(sym, market)
             candles = {}
             cached_ratios: set[str] = set()
             for iv in params["intervals"]:
-                meta = read_cached_meta(sym, iv, market=market, cache_dir=self.cache_dir)
+                meta = read_cached_meta(sym, iv, market=row_market, cache_dir=self.cache_dir)
                 if meta and int(meta.get("count") or 0) > 0:
                     candles[iv] = meta
-                if sym != "BTCUSDT":
+                if row_market != "macro" and sym != "BTCUSDT":
                     if self.bg.running and params.get("cache_ratio"):
-                        if self.bg.get_live_candles(market, sym, iv, limit=1) and self.bg.get_live_candles(market, "BTCUSDT", iv, limit=1):
+                        if self.bg.get_live_candles(row_market, sym, iv, limit=1) and self.bg.get_live_candles(row_market, "BTCUSDT", iv, limit=1):
                             cached_ratios.add(iv)
                     else:
-                        ratio_meta = read_cached_ratio_meta(sym, "BTCUSDT", iv, market=market, cache_dir=self.cache_dir)
+                        ratio_meta = read_cached_ratio_meta(sym, "BTCUSDT", iv, market=row_market, cache_dir=self.cache_dir)
                         if ratio_meta and int(ratio_meta.get("count") or 0) > 0:
                             cached_ratios.add(iv)
             rows[sym] = (candles, cached_ratios)
@@ -147,7 +181,7 @@ class _WatchlistMixin:
         self._render_monitor_header("Home  ›  Watchlist", monitor_lines=monitor_lines)
         if params is None:
             params = self._sync_params()
-        symbols = params["symbols"]
+        symbols = self._all_watchlist_symbols(params)
         market = params["market"]
         intervals = params["intervals"]
 
@@ -189,9 +223,23 @@ class _WatchlistMixin:
         if (show_chg or show_chg_pct) and chg_iv not in intervals:
             chg_iv = intervals[0]
 
+        sym_labels: Dict[str, str] = {}
+        for sym in symbols:
+            row_market = self._symbol_market(sym, market)
+            cached_candles = cache_rows[sym][0]
+            exch = ""
+            for meta in cached_candles.values():
+                if isinstance(meta, dict) and meta.get("exchange"):
+                    exch = str(meta["exchange"]).strip().upper()
+                    break
+            if not exch:
+                exch = "CRYPTOCAP" if row_market == "macro" else "BINANCE"
+            sym_labels[sym] = f"{exch[0]}:{sym}"
+        sym_width = max(14, *(len(lbl) for lbl in sym_labels.values()))
+
         inner_w = self._box_inner_width()
         n_gaps = 3 + (1 if show_chg else 0) + (1 if show_chg_pct else 0)
-        content_w = 32 + (10 if show_chg else 0) + (8 if show_chg_pct else 0) + tf_width + upd_width
+        content_w = 20 + sym_width + (10 if show_chg else 0) + (8 if show_chg_pct else 0) + tf_width + upd_width
         total_gap = max(n_gaps * 2, inner_w - content_w)
         base_g, rem_g = divmod(total_gap, n_gaps)
         gaps = [" " * (base_g + (1 if idx_g < rem_g else 0)) for idx_g in range(n_gaps)]
@@ -207,7 +255,7 @@ class _WatchlistMixin:
             g_idx += 1
         g_tfs_tick = gaps[g_idx]
 
-        hdr_parts = f"{BOLD}{'#':<3} {'SYMBOL':<12}{g_sym_prc}{'PRICE':>11}"
+        hdr_parts = f"{BOLD}{'#':<3} {'SYMBOL':<{sym_width}}{g_sym_prc}{'PRICE':>11}"
         if show_chg:
             hdr_parts += f"{g_after_prc}{'CHG':>10}"
             if show_chg_pct:
@@ -231,13 +279,14 @@ class _WatchlistMixin:
         )
         for i in range(r_start, r_end):
             sym = symbols[i]
+            row_market = self._symbol_market(sym, market)
             idx = i + 1
-            cache_ratio_on = bool(params.get("cache_ratio"))
+            cache_ratio_on = bool(params.get("cache_ratio")) and row_market != "macro"
             pending, ratio_pending = self._pending_intervals_for_symbol(
-                market, sym, intervals, repair_keys, cache_ratio_on,
+                row_market, sym, intervals, repair_keys, cache_ratio_on,
             )
             failed, ratio_failed = self._pending_intervals_for_symbol(
-                market, sym, intervals, error_keys, cache_ratio_on,
+                row_market, sym, intervals, error_keys, cache_ratio_on,
             )
             row_entry = cache_rows[sym]
             cached_candles = row_entry[0]
@@ -263,10 +312,11 @@ class _WatchlistMixin:
 
             usdt_ready_ivs: set[str] = set()
             latest_price = "-"
+            latest_price_raw: Optional[float] = None
             latest_price_ms = -1
             latest_upd_ms = 0
             for iv in intervals:
-                live = live_ticks.get(f"{market}:{sym}:{iv}")
+                live = live_ticks.get(f"{row_market}:{sym}:{iv}")
                 if iv in cached_candles or live:
                     if iv not in pending:
                         usdt_ready_ivs.add(iv)
@@ -280,7 +330,14 @@ class _WatchlistMixin:
                         latest_upd_ms = upd_ms
                     if upd_ms >= latest_price_ms and close_val is not None:
                         latest_price_ms = upd_ms
-                        latest_price = str(close_val)
+                        try:
+                            latest_price_raw = float(close_val)
+                        except (TypeError, ValueError):
+                            latest_price_raw = None
+                        if row_market == "macro" and latest_price_raw is not None:
+                            latest_price = self._format_macro_value(sym, latest_price_raw)
+                        else:
+                            latest_price = str(close_val)
 
             if latest_upd_ms:
                 age_s = max(0, (now_ms - latest_upd_ms) // 1000)
@@ -334,7 +391,7 @@ class _WatchlistMixin:
 
             tv_up = _C._code("\x1b[38;5;36m")
             tv_down = _C._code("\x1b[38;5;203m")
-            unchanged_part, changed_part, chg_color = self._format_price_diff_parts(market, sym, latest_price)
+            unchanged_part, changed_part, chg_color = self._format_price_diff_parts(row_market, sym, latest_price)
             prc_pad = " " * max(0, 11 - len(latest_price))
             prc_cell = (
                 prc_pad
@@ -348,19 +405,21 @@ class _WatchlistMixin:
                 pct_str = "-"
                 chg_col = DIM
                 if latest_price != "-":
-                    try:
-                        curr_px = float(latest_price)
-                    except ValueError:
-                        curr_px = None
+                    curr_px = latest_price_raw
+                    if curr_px is None:
+                        try:
+                            curr_px = float(latest_price)
+                        except ValueError:
+                            curr_px = None
                     if curr_px is not None:
                         ref_candles = None
                         if self.bg.running:
-                            ram_res = self.bg.get_live_candles(market, sym, chg_iv, limit=1)
+                            ram_res = self.bg.get_live_candles(row_market, sym, chg_iv, limit=1)
                             if ram_res:
                                 ref_candles = ram_res.get("candles")
-                        elif chg_iv in cached_candles:
+                        if ref_candles is None and chg_iv in cached_candles:
                             disk_res = read_cached_ohlcv(
-                                sym, chg_iv, market=market, cache_dir=self.cache_dir, limit=1,
+                                sym, chg_iv, market=row_market, cache_dir=self.cache_dir, limit=1,
                             )
                             if disk_res:
                                 ref_candles = disk_res.get("candles")
@@ -369,8 +428,11 @@ class _WatchlistMixin:
                             if base_px > 0:
                                 diff_px = curr_px - base_px
                                 pct_px = (diff_px / base_px) * 100.0
-                                dec = len(latest_price.split(".", 1)[1]) if "." in latest_price else 2
-                                chg_str = f"{abs(diff_px):.{dec}f}"
+                                if row_market == "macro":
+                                    chg_str = self._format_macro_value(sym, abs(diff_px))
+                                else:
+                                    dec = len(latest_price.split(".", 1)[1]) if "." in latest_price else 2
+                                    chg_str = f"{abs(diff_px):.{dec}f}"
                                 pct_str = f"{abs(pct_px):.2f}%"
                                 chg_col = tv_up if diff_px > 0 else (tv_down if diff_px < 0 else DIM)
                 if show_chg:
@@ -388,12 +450,15 @@ class _WatchlistMixin:
                 chg_cells = g_after_prc
 
             is_sel = i == selected_idx
+            disp_sym = sym_labels[sym]
+            exch_part, sym_part = disp_sym.split(":", 1)
+            pad_after = " " * max(0, sym_width - len(disp_sym))
             if is_sel and (sys.stdout.isatty() or _C.ENABLED):
                 pointer = _C.wrap("❯", BRIGHT_CYAN, BOLD)
-                sym_cell = f"{BRIGHT_CYAN}{BOLD}{sym:<12}{RESET}"
+                sym_cell = f"{DIM}{exch_part}:{RESET}{BRIGHT_CYAN}{BOLD}{sym_part}{RESET}{pad_after}"
             else:
                 pointer = " "
-                sym_cell = f"{WHITE}{BOLD}{sym:<12}{RESET}"
+                sym_cell = f"{DIM}{exch_part}:{RESET}{WHITE}{BOLD}{sym_part}{RESET}{pad_after}"
 
             print(
                 f"  {pointer} {DIM}{idx:<3}{RESET} {sym_cell}{g_sym_prc}"
@@ -437,7 +502,7 @@ class _WatchlistMixin:
     ) -> List[str]:
         if params is None:
             params = self._sync_params()
-        market = params["market"]
+        market = self._symbol_market(sym, params["market"])
         intervals = params["intervals"]
         now_ms = int(time.time() * 1000)
 
@@ -502,14 +567,22 @@ class _WatchlistMixin:
                     fallback_iv = iv
                 if upd_ms >= latest_upd_ms:
                     latest_upd_ms = upd_ms
-                    latest_price = str(c_last.get("close", meta.get("latest_close", "-")))
+                    raw_px = c_last.get("close", meta.get("latest_close"))
+                    if raw_px is not None:
+                        latest_price = self._format_macro_value(sym, float(raw_px)) if market == "macro" else str(raw_px)
+                    else:
+                        latest_price = "-"
             elif live:
                 if iv not in pending:
                     cached_tfs.append(iv)
                 upd_ms = int(live.get("updated_at_ms") or 0)
                 if upd_ms >= latest_upd_ms:
                     latest_upd_ms = upd_ms
-                    latest_price = str(live.get("close", "-"))
+                    raw_px = live.get("close")
+                    if raw_px is not None:
+                        latest_price = self._format_macro_value(sym, float(raw_px)) if market == "macro" else str(raw_px)
+                    else:
+                        latest_price = "-"
 
             if sym != "BTCUSDT":
                 if self.bg.running and params.get("cache_ratio"):
@@ -554,7 +627,9 @@ class _WatchlistMixin:
                 len(o_str.split(".", 1)[1]) if "." in o_str else 0,
                 len(c_str.split(".", 1)[1]) if "." in c_str else 0,
             )
-            if vol >= 1_000_000_000:
+            if vol >= 1_000_000_000_000:
+                vol_str = f"{vol / 1_000_000_000_000:.2f}T"
+            elif vol >= 1_000_000_000:
                 vol_str = f"{vol / 1_000_000_000:.2f}B"
             elif vol >= 1_000_000:
                 vol_str = f"{vol / 1_000_000:.2f}M"
@@ -562,12 +637,24 @@ class _WatchlistMixin:
                 vol_str = f"{vol / 1_000:.2f}K"
             else:
                 vol_str = f"{vol:.2f}" if vol > 0 else "0"
+            if market == "macro":
+                o_disp = self._format_macro_value(sym, open_px)
+                h_disp = self._format_macro_value(sym, high_px)
+                l_disp = self._format_macro_value(sym, low_px)
+                c_disp = self._format_macro_value(sym, close_px)
+                diff_disp = f"{'+' if diff_px >= 0 else '-'}{self._format_macro_value(sym, abs(diff_px))}"
+            else:
+                o_disp = f"{open_px:g}"
+                h_disp = f"{high_px:g}"
+                l_disp = f"{low_px:g}"
+                c_disp = f"{close_px:g}"
+                diff_disp = f"{diff_px:+.{dec}f}"
             candle_str = (
                 f"{DIM}({show_iv}){RESET} "
-                f"{DIM}O:{RESET}{c_col}{open_px:g}{RESET}  "
-                f"{DIM}H:{RESET}{c_col}{high_px:g}{RESET}  "
-                f"{DIM}L:{RESET}{c_col}{low_px:g}{RESET}  "
-                f"{DIM}C:{RESET}{c_col}{close_px:g} {diff_px:+.{dec}f} ({chg:+.2f}%){RESET}  "
+                f"{DIM}O:{RESET}{c_col}{o_disp}{RESET}  "
+                f"{DIM}H:{RESET}{c_col}{h_disp}{RESET}  "
+                f"{DIM}L:{RESET}{c_col}{l_disp}{RESET}  "
+                f"{DIM}C:{RESET}{c_col}{c_disp} {diff_disp} ({chg:+.2f}%){RESET}  "
                 f"{DIM}Vol:{RESET}{c_col}{vol_str}{RESET}"
             )
 
@@ -611,7 +698,7 @@ class _WatchlistMixin:
 
     def _build_coin_detail_items(self, sym: str) -> List[Tuple[str, str, str]]:
         params = self._sync_params()
-        market = params["market"]
+        market = self._symbol_market(sym, params["market"])
         sym_dir = Path(self.cache_dir) / market / sym
         disk_bytes = 0
         if sym_dir.is_dir():
@@ -622,11 +709,12 @@ class _WatchlistMixin:
                     except OSError:
                         pass
         hist_label = f"History ({format_bytes(disk_bytes)})" if disk_bytes > 0 else "History"
-        return [
-            ("history", f"{hist_label} {DIM}›{RESET}", f"View cached history & backfill {sym}"),
+        items = [
+            ("history", f"{hist_label} {DIM}›{RESET}", f"View cached history for {sym}" if market == "macro" else f"View cached history & backfill {sym}"),
             ("remove_one", f"Remove {sym} {DIM}›{RESET}", f"Remove {sym} from watchlist"),
             ("back", "Back", "Return to Watchlist"),
         ]
+        return items
 
     def _render_colored_candles(
         self,
@@ -672,9 +760,9 @@ class _WatchlistMixin:
 
     def _action_coin_inspect(self, sym: str) -> Optional[str]:
         params = self._sync_params()
-        market = params["market"]
+        market = self._symbol_market(sym, params["market"])
         mode = "usdt"
-        if sym != "BTCUSDT":
+        if sym != "BTCUSDT" and market != "macro":
             base = sym[:-4] if sym.endswith("USDT") else sym
             p_choice = self._select_menu(
                 f"Home  ›  Watchlist  ›  {sym}  ›  Inspect Candles",
@@ -867,7 +955,7 @@ class _WatchlistMixin:
         last = 0
         while True:
             params = self._sync_params()
-            market = params["market"]
+            market = self._symbol_market(sym, params["market"])
             intervals = params["intervals"]
             base_crumb = breadcrumb_prefix or f"Home  ›  Watchlist  ›  {sym}  ›  History"
             items = [
@@ -891,27 +979,66 @@ class _WatchlistMixin:
                 return None
             last = next((i for i, it in enumerate(items) if it[0] == choice), 0)
             if choice == "backfill":
-                res = self._action_coin_backfill(sym)
-                if res == "__EXIT__":
-                    return "__EXIT__"
+                if market == "macro":
+                    from network.websocket.cache_repair import repair_macro_series
+                    _clear_screen()
+                    self._render_monitor_header(f"{base_crumb}  ›  TradingView Backfill")
+                    print(f"\n  {DIM}Fetching up to 5,000 recent TradingView bars for {sym} across {', '.join(intervals)}...{RESET}")
+                    res = repair_macro_series(
+                        self.cache_dir,
+                        [sym],
+                        intervals,
+                        params["cache_limit"],
+                        compress=params["compress_history"],
+                        timeout=self.timeout,
+                        proxy=self.proxy,
+                        full=True,
+                    )
+                    print(f"  {DIM}Timeframes     :{RESET} {res['scanned']}")
+                    print(f"  {DIM}Candles added  :{RESET} {BRIGHT_GREEN}+{res['healed_candles']}{RESET}")
+                    for err_k, err_v in res.get("errors", {}).items():
+                        print(f"  {RED}[ERROR] {err_k}: {err_v}{RESET}")
+                    _pause()
+                else:
+                    res = self._action_coin_backfill(sym)
+                    if res == "__EXIT__":
+                        return "__EXIT__"
             elif choice == "repair_gaps":
                 _clear_screen()
                 self._render_monitor_header(f"{base_crumb}  ›  Repair Gaps")
                 print(f"\n  {DIM}Scanning {sym} across {len(intervals)} timeframe(s)...{RESET}")
-                res = repair_watchlist_gaps(
-                    symbols=[sym],
-                    intervals=intervals,
-                    market=market,
-                    cache_dir=self.cache_dir,
-                    cache_limit=params["cache_limit"],
-                    timeout=self.timeout,
-                    proxy=self.proxy,
-                )
-                print(f"  {DIM}Scanned files  :{RESET} {res['scanned_files']}")
-                print(f"  {DIM}Time gaps      :{RESET} {res['gaps_found']}")
-                print(f"  {DIM}Price anomalies:{RESET} {res.get('anomalies_found', 0)}")
-                print(f"  {DIM}Files repaired :{RESET} {res['repaired_files']}")
-                print(f"  {DIM}Candles healed :{RESET} {BRIGHT_GREEN}{res['healed_candles']}{RESET}")
+                if market == "macro":
+                    from network.websocket.cache_repair import repair_macro_series
+                    res = repair_macro_series(
+                        self.cache_dir,
+                        [sym],
+                        intervals,
+                        params["cache_limit"],
+                        compress=params["compress_history"],
+                        timeout=self.timeout,
+                        proxy=self.proxy,
+                        full=False,
+                    )
+                    print(f"  {DIM}Timeframes     :{RESET} {res['scanned']}")
+                    print(f"  {DIM}Time gaps      :{RESET} {res['gaps_found']}")
+                    print(f"  {DIM}Candles healed :{RESET} {BRIGHT_GREEN}{res['healed_candles']}{RESET}")
+                    for err_k, err_v in res.get("errors", {}).items():
+                        print(f"  {RED}[ERROR] {err_k}: {err_v}{RESET}")
+                else:
+                    res = repair_watchlist_gaps(
+                        symbols=[sym],
+                        intervals=intervals,
+                        market=market,
+                        cache_dir=self.cache_dir,
+                        cache_limit=params["cache_limit"],
+                        timeout=self.timeout,
+                        proxy=self.proxy,
+                    )
+                    print(f"  {DIM}Scanned files  :{RESET} {res['scanned_files']}")
+                    print(f"  {DIM}Time gaps      :{RESET} {res['gaps_found']}")
+                    print(f"  {DIM}Price anomalies:{RESET} {res.get('anomalies_found', 0)}")
+                    print(f"  {DIM}Files repaired :{RESET} {res['repaired_files']}")
+                    print(f"  {DIM}Candles healed :{RESET} {BRIGHT_GREEN}{res['healed_candles']}{RESET}")
                 _pause()
             elif choice == "prune_history":
                 prune_choice = self._select_menu(
@@ -962,7 +1089,7 @@ class _WatchlistMixin:
         last = 0
         while True:
             params = self._sync_params()
-            market = params["market"]
+            market = self._symbol_market(sym, params["market"])
             items = self._build_coin_detail_items(sym)
             choice = self._select_menu(
                 f"Home  ›  Watchlist  ›  {sym}",
@@ -996,8 +1123,10 @@ class _WatchlistMixin:
                 if confirm != "yes":
                     continue
                 with self._state_lock:
-                    if sym in self.state["symbols"]:
-                        self.state["symbols"].remove(sym)
+                    target_key = "macro_symbols" if market == "macro" else "symbols"
+                    target_list = self.state.setdefault(target_key, [])
+                    if sym in target_list:
+                        target_list.remove(sym)
                         self._save()
                 sym_dir = Path(self.cache_dir) / market / sym
                 if sym_dir.exists():
@@ -1072,7 +1201,13 @@ class _WatchlistMixin:
             while True:
                 self._drain_ui_wake()
                 params = self._sync_params()
-                signature = (params["market"], params["symbols"], params["intervals"], params["cache_ratio"])
+                signature = (
+                    params["market"],
+                    params["symbols"],
+                    tuple(params.get("macro_symbols") or ()),
+                    params["intervals"],
+                    params["cache_ratio"],
+                )
                 now = time.monotonic()
                 bg_snap = self.bg.status_dict() if self.bg.running else None
                 live_repairs_changed = bg_snap is not None and (
@@ -1187,7 +1322,7 @@ class _WatchlistMixin:
     def _action_add_coins(self) -> None:
         _clear_screen()
         self._render_monitor_header("Home  ›  Watchlist  ›  Add Coin(s)")
-        print(f"\n  {DIM}Enter one or more symbols separated by space or comma (e.g. SOL, ETH, AVAX).{RESET}")
+        print(f"\n  {DIM}Enter one or more symbols separated by space or comma (e.g. SOL, ETH, ETH.D, TOTAL3).{RESET}")
         print(f"  {DIM}Leave empty to cancel.{RESET}\n")
         try:
             raw = input(f"  {BRIGHT_CYAN}Symbol(s) to add:{RESET} ").strip()
@@ -1202,18 +1337,28 @@ class _WatchlistMixin:
             if p:
                 new_syms.append(normalize_symbol(p))
 
-        added: List[str] = []
+        added_binance: List[str] = []
+        added_macro: List[str] = []
         already: List[str] = []
         with self._state_lock:
+            macro_list = self.state.setdefault("macro_symbols", [])
             for sym in new_syms:
-                if sym in self.state["symbols"]:
-                    already.append(sym)
+                if is_macro_symbol(sym):
+                    if sym in macro_list:
+                        already.append(sym)
+                    else:
+                        macro_list.append(sym)
+                        added_macro.append(sym)
                 else:
-                    self.state["symbols"].append(sym)
-                    added.append(sym)
-            if added:
+                    if sym in self.state["symbols"]:
+                        already.append(sym)
+                    else:
+                        self.state["symbols"].append(sym)
+                        added_binance.append(sym)
+            if added_binance or added_macro:
                 self._save()
 
+        added = added_binance + added_macro
         if already:
             print(f"\n  {YELLOW}Already in watchlist:{RESET} {', '.join(already)}")
         if not added:
@@ -1222,21 +1367,41 @@ class _WatchlistMixin:
 
         print(f"\n  {BRIGHT_GREEN}Added:{RESET} {', '.join(added)}")
         params = self._sync_params()
-        print(f"  {CYAN}Syncing ({params['market']})...{RESET}")
-        try:
-            summary = sync_watchlist(
-                symbols=added,
-                intervals=params["intervals"],
-                market=params["market"],
-                cache_ratio=params["cache_ratio"],
-                cache_dir=self.cache_dir,
-                cache_limit=self.cache_limit,
-                timeout=self.timeout,
-                proxy=self.proxy,
-            )
-            print(f"  {GREEN}{_format_watch_line(summary)}{RESET}")
-            for err in summary["errors"]:
-                print(f"  {RED}[WARN] {err['symbol']} {err['interval']}: {err['error']}{RESET}")
-        except Exception as exc:
-            print(f"  {YELLOW}[WARN] Added to watchlist, but initial sync failed: {exc}{RESET}")
+        if added_binance:
+            print(f"  {CYAN}Syncing ({params['market']})...{RESET}")
+            try:
+                summary = sync_watchlist(
+                    symbols=added_binance,
+                    intervals=params["intervals"],
+                    market=params["market"],
+                    cache_ratio=params["cache_ratio"],
+                    cache_dir=self.cache_dir,
+                    cache_limit=self.cache_limit,
+                    timeout=self.timeout,
+                    proxy=self.proxy,
+                )
+                print(f"  {GREEN}{_format_watch_line(summary)}{RESET}")
+                for err in summary["errors"]:
+                    print(f"  {RED}[WARN] {err['symbol']} {err['interval']}: {err['error']}{RESET}")
+            except Exception as exc:
+                print(f"  {YELLOW}[WARN] Added to watchlist, but initial sync failed: {exc}{RESET}")
+        if added_macro:
+            from network.websocket.cache_repair import repair_macro_series
+            print(f"  {CYAN}Syncing macro (TradingView CRYPTOCAP)...{RESET}")
+            try:
+                res = repair_macro_series(
+                    self.cache_dir,
+                    added_macro,
+                    params["intervals"],
+                    params["cache_limit"],
+                    compress=params["compress_history"],
+                    timeout=self.timeout,
+                    proxy=self.proxy,
+                    full=False,
+                )
+                print(f"  {GREEN}Synced {len(added_macro)} macro symbol(s) (+{res['healed_candles']} candles){RESET}")
+                for err_k, err_v in res.get("errors", {}).items():
+                    print(f"  {RED}[WARN] {err_k}: {err_v}{RESET}")
+            except Exception as exc:
+                print(f"  {YELLOW}[WARN] Added macro symbol(s), but initial sync failed: {exc}{RESET}")
         _pause()

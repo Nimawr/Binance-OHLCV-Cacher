@@ -12,6 +12,7 @@ from typing import Any, Dict, Iterator, List
 from core.config import (
     DEFAULT_CACHE_LIMIT,
     DEFAULT_SYNC_INTERVALS,
+    is_macro_symbol,
     ms_to_iso,
     normalize_interval,
     normalize_symbol,
@@ -62,10 +63,23 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
                     normalize_interval(iv) for iv in data.get("intervals", DEFAULT_SYNC_INTERVALS)
                 ]
                 symbols = []
+                macro_symbols = []
                 for s in data.get("symbols", []):
                     sym = normalize_symbol(str(s))
-                    if sym not in symbols:
+                    if is_macro_symbol(sym):
+                        if sym not in macro_symbols:
+                            macro_symbols.append(sym)
+                    elif sym not in symbols:
                         symbols.append(sym)
+                if "macro_symbols" in data and isinstance(data["macro_symbols"], list):
+                    for s in data["macro_symbols"]:
+                        sym = normalize_symbol(str(s))
+                        if sym and sym not in macro_symbols:
+                            macro_symbols.append(sym)
+                else:
+                    macro_symbols = _discover_cached_symbols(cache_dir, "macro") or [
+                        "BTC.D", "USDT.D", "TOTAL", "TOTAL2", "TOTAL3",
+                    ]
                 refresh_mode = str(data.get("ui_refresh_mode") or "timer").lower()
                 if refresh_mode not in ("ws", "timer", "manual"):
                     refresh_mode = "timer"
@@ -118,12 +132,14 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
                     "mcp_port": mcp_port,
                     "mcp_enabled": bool(data.get("mcp_enabled", False)),
                     "ws_enabled": bool(data.get("ws_enabled", True)),
+                    "macro_sync": bool(data.get("macro_sync", True)),
                     "daemon_mode": bool(data.get("daemon_mode", False)),
                     "watchlist_show_chg": bool(data.get("watchlist_show_chg", True)),
                     "watchlist_show_chg_pct": bool(data.get("watchlist_show_chg_pct", True)),
                     "watchlist_chg_interval": str(data.get("watchlist_chg_interval", "1h")),
                     "proxy": proxy,
                     "symbols": symbols,
+                    "macro_symbols": macro_symbols,
                 }
         except Exception:
             pass
@@ -138,6 +154,9 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
             market = "futures"
 
     symbols = _discover_cached_symbols(cache_dir, market)
+    macro_symbols = _discover_cached_symbols(cache_dir, "macro") or [
+        "BTC.D", "USDT.D", "TOTAL", "TOTAL2", "TOTAL3",
+    ]
     intervals = list(parse_intervals_arg(args.intervals))
     try:
         default_proxy = normalize_proxy_url(getattr(args, "proxy", None))
@@ -160,12 +179,14 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
         "mcp_port": 8081,
         "mcp_enabled": False,
         "ws_enabled": True,
+        "macro_sync": True,
         "daemon_mode": False,
         "watchlist_show_chg": True,
         "watchlist_show_chg_pct": True,
         "watchlist_chg_interval": "1h",
         "proxy": default_proxy,
         "symbols": symbols,
+        "macro_symbols": macro_symbols,
     }
     _save_interactive_state(cache_dir, state)
     return state
@@ -190,12 +211,14 @@ def _save_interactive_state(cache_dir: str, state: Dict[str, Any]) -> None:
         "mcp_port": int(state.get("mcp_port", 8081)),
         "mcp_enabled": bool(state.get("mcp_enabled", False)),
         "ws_enabled": bool(state.get("ws_enabled", True)),
+        "macro_sync": bool(state.get("macro_sync", True)),
         "daemon_mode": bool(state.get("daemon_mode", False)),
         "watchlist_show_chg": bool(state.get("watchlist_show_chg", True)),
         "watchlist_show_chg_pct": bool(state.get("watchlist_show_chg_pct", True)),
         "watchlist_chg_interval": str(state.get("watchlist_chg_interval", "1h")),
         "proxy": state.get("proxy") or None,
         "symbols": state["symbols"],
+        "macro_symbols": list(state.get("macro_symbols") or []),
     }
     with _state_write_lock(cache_dir):
         _atomic_write_json(_watchlist_file_path(cache_dir), payload)

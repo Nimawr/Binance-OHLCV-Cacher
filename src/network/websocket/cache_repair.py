@@ -180,3 +180,64 @@ def repair_cached_series(
                 results.put(result)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+
+
+# ---------------------------------------------------------------------------
+# Macro (CRYPTOCAP via TradingView) gap repair
+# ---------------------------------------------------------------------------
+
+def macro_bars_needed(cache_dir: str, sym: str, iv: str, cache_limit: int, now_ms: Optional[int] = None) -> int:
+    """How many recent TradingView bars are needed to fill the tail gap and any recent internal gaps (max 5000)."""
+    from network.tradingview import TV_MAX_BARS
+
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    iv_ms = _interval_to_ms(iv)
+    floor_bars = max(10, min(cache_limit, TV_MAX_BARS) if cache_limit > 0 else 300)
+    cached = read_cached_ohlcv(sym, iv, market="macro", cache_dir=cache_dir, limit=TV_MAX_BARS)
+    candles = (cached or {}).get("candles") or []
+    if not candles:
+        return min(TV_MAX_BARS, floor_bars)
+    needed = (now_ms - int(candles[-1]["timestamp"])) // iv_ms + 2
+    gaps = detect_candle_gaps(candles, iv)
+    if gaps:
+        earliest_gap = min(start for start, _, _ in gaps)
+        needed = max(needed, (now_ms - earliest_gap) // iv_ms + 2)
+    return int(max(10, min(TV_MAX_BARS, needed)))
+
+
+def repair_macro_series(
+    cache_dir: str,
+    symbols: List[str],
+    intervals: List[str],
+    cache_limit: int,
+    compress: bool = True,
+    timeout: int = 15,
+    proxy: Optional[str] = None,
+    full: bool = False,
+) -> Dict[str, Any]:
+    """Fetch recent bars from TradingView and merge them into data/macro/ (fills gaps up to 5000 bars back)."""
+    from core.cache.storage import write_historical_chunks
+    from network.tradingview import TV_MAX_BARS, fetch_tv_history, tv_resolution
+
+    out: Dict[str, Any] = {"scanned": 0, "gaps_found": 0, "healed_candles": 0, "errors": {}}
+    for sym in symbols:
+        for iv in intervals:
+            if tv_resolution(iv) is None:
+                continue
+            out["scanned"] += 1
+            key = f"{sym}:{iv}"
+            try:
+                before = read_cached_ohlcv(sym, iv, market="macro", cache_dir=cache_dir, limit=TV_MAX_BARS)
+                before_candles = (before or {}).get("candles") or []
+                out["gaps_found"] += sum(c for _, _, c in detect_candle_gaps(before_candles, iv))
+                before_ts = {int(c["timestamp"]) for c in before_candles}
+                n_bars = TV_MAX_BARS if full else macro_bars_needed(cache_dir, sym, iv, cache_limit)
+                bars = fetch_tv_history(sym, iv, n_bars=n_bars, timeout=timeout, proxy=proxy)
+                closed = [c for c in bars if c.get("is_closed")]
+                if closed:
+                    write_historical_chunks(sym, iv, "macro", cache_dir, closed, compress=compress)
+                    out["healed_candles"] += sum(1 for c in closed if int(c["timestamp"]) not in before_ts)
+            except Exception as exc:
+                out["errors"][key] = str(exc)
+    return out
