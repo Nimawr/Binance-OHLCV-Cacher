@@ -38,7 +38,9 @@ def _discover_cached_symbols(cache_dir: str, market: str) -> List[str]:
         return []
     symbols: List[str] = []
     for entry in sorted(market_dir.iterdir()):
-        if entry.is_dir() and any(entry.glob("*.json")):
+        if not entry.is_dir():
+            continue
+        if any(sub.is_dir() and ((sub / "manifest.json").is_file() or any(sub.glob("*.json"))) for sub in entry.iterdir()):
             symbols.append(entry.name.upper())
     if "BTCUSDT" in symbols:
         symbols.remove("BTCUSDT")
@@ -77,8 +79,9 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
                     cache_limit = int(raw_limit)
                 except (TypeError, ValueError):
                     cache_limit = DEFAULT_CACHE_LIMIT
-                if cache_limit < 0:
-                    cache_limit = 0
+                if cache_limit <= 0:
+                    cache_limit = DEFAULT_CACHE_LIMIT
+                cache_limit = min(10_000, cache_limit)
                 try:
                     api_port = int(data.get("api_port", 8080))
                 except (TypeError, ValueError):
@@ -107,12 +110,18 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
                     "ui_refresh_mode": refresh_mode,
                     "ui_refresh_sec": refresh_sec,
                     "cache_limit": cache_limit,
+                    "history_depth": str(data.get("history_depth") or ("max" if cache_limit <= 0 else str(cache_limit))),
+                    "use_archive_downloads": bool(data.get("use_archive_downloads", True)),
+                    "compress_history": bool(data.get("compress_history", True)),
                     "api_port": api_port,
                     "api_enabled": bool(data.get("api_enabled", False)),
                     "mcp_port": mcp_port,
                     "mcp_enabled": bool(data.get("mcp_enabled", False)),
                     "ws_enabled": bool(data.get("ws_enabled", True)),
                     "daemon_mode": bool(data.get("daemon_mode", False)),
+                    "watchlist_show_chg": bool(data.get("watchlist_show_chg", True)),
+                    "watchlist_show_chg_pct": bool(data.get("watchlist_show_chg_pct", True)),
+                    "watchlist_chg_interval": str(data.get("watchlist_chg_interval", "1h")),
                     "proxy": proxy,
                     "symbols": symbols,
                 }
@@ -143,12 +152,18 @@ def _load_interactive_state(cache_dir: str, args: argparse.Namespace, market_exp
         "ui_refresh_mode": "timer",
         "ui_refresh_sec": 1.0,
         "cache_limit": int(getattr(args, "cache_limit", DEFAULT_CACHE_LIMIT)),
+        "history_depth": str(DEFAULT_CACHE_LIMIT),
+        "use_archive_downloads": True,
+        "compress_history": True,
         "api_port": 8080,
         "api_enabled": False,
         "mcp_port": 8081,
         "mcp_enabled": False,
         "ws_enabled": True,
         "daemon_mode": False,
+        "watchlist_show_chg": True,
+        "watchlist_show_chg_pct": True,
+        "watchlist_chg_interval": "1h",
         "proxy": default_proxy,
         "symbols": symbols,
     }
@@ -166,13 +181,19 @@ def _save_interactive_state(cache_dir: str, state: Dict[str, Any]) -> None:
         "show_home_status": bool(state.get("show_home_status", True)),
         "ui_refresh_mode": str(state.get("ui_refresh_mode", "timer")),
         "ui_refresh_sec": float(state.get("ui_refresh_sec", 1.0)),
-        "cache_limit": int(state.get("cache_limit", DEFAULT_CACHE_LIMIT)),
+        "cache_limit": max(1, min(10_000, int(state.get("cache_limit", DEFAULT_CACHE_LIMIT) or DEFAULT_CACHE_LIMIT))),
+        "history_depth": str(state.get("history_depth", state.get("cache_limit", DEFAULT_CACHE_LIMIT))),
+        "use_archive_downloads": bool(state.get("use_archive_downloads", True)),
+        "compress_history": bool(state.get("compress_history", True)),
         "api_port": int(state.get("api_port", 8080)),
         "api_enabled": bool(state.get("api_enabled", False)),
         "mcp_port": int(state.get("mcp_port", 8081)),
         "mcp_enabled": bool(state.get("mcp_enabled", False)),
         "ws_enabled": bool(state.get("ws_enabled", True)),
         "daemon_mode": bool(state.get("daemon_mode", False)),
+        "watchlist_show_chg": bool(state.get("watchlist_show_chg", True)),
+        "watchlist_show_chg_pct": bool(state.get("watchlist_show_chg_pct", True)),
+        "watchlist_chg_interval": str(state.get("watchlist_chg_interval", "1h")),
         "proxy": state.get("proxy") or None,
         "symbols": state["symbols"],
     }

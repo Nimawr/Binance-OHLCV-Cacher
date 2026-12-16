@@ -11,12 +11,11 @@ from core.cache import (
     _load_interactive_state,
     detect_candle_gaps,
     read_cached_ohlcv,
-    read_cached_ratio_ohlcv,
-    sync_ratio_to_cache,
 )
 from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+from network.rest import _compute_ratio_result
+from network.websocket.sync_manager import get_active_bg
 from core.cache.storage import _slice_result
-from core.cache.sync import repair_cached_ohlcv
 
 VALID_MARKETS = ("futures", "spot")
 CLOSED_ONLY_PROPERTY = {
@@ -102,29 +101,23 @@ def read_cached_pair(
     if norm_sym == "BTCUSDT":
         btc_res: Optional[Dict[str, Any]] = None
     else:
-        btc_res = read_cached_ratio_ohlcv(
-            numerator=norm_sym,
-            denominator="BTCUSDT",
-            interval=norm_iv,
-            market=market,
-            cache_dir=cache_dir,
-            limit=limit,
+        bg = get_active_bg()
+        btc_res = (
+            bg.get_live_ratio_candles(market, norm_sym, "BTCUSDT", norm_iv, limit=limit)
+            if bg is not None and bg.running
+            else None
         )
-        rebuild = btc_res is None or (timeout is not None and (
-            not btc_res["candles"] or bool(detect_candle_gaps(btc_res["candles"], norm_iv))
-        ))
-        if rebuild and usdt_res and usdt_res["candles"]:
-            if timeout is not None:
-                read_analysis_series(
-                    symbol="BTCUSDT", interval=norm_iv, market=market, cache_dir=cache_dir,
-                    limit=limit, timeout=timeout, proxy=proxy,
-                )
-            try:
-                if sync_ratio_to_cache(norm_sym, "BTCUSDT", norm_iv, market, cache_dir):
-                    btc_res = read_cached_ratio_ohlcv(norm_sym, "BTCUSDT", norm_iv, market, cache_dir, limit)
-            except OSError:
-                # A cache write failure leaves the existing ratio available.
-                pass
+        if btc_res is not None and limit is not None and len(btc_res.get("candles", [])) < limit:
+            btc_res = None
+        if btc_res is None and usdt_res and usdt_res["candles"]:
+            den_res = read_analysis_series(
+                symbol="BTCUSDT", interval=norm_iv, market=market, cache_dir=cache_dir,
+                limit=limit, timeout=timeout, proxy=proxy,
+            )
+            if den_res and den_res["candles"]:
+                btc_res = _compute_ratio_result(usdt_res, den_res)
+                if limit is not None and limit > 0 and len(btc_res["candles"]) > limit:
+                    btc_res = _slice_result(btc_res, limit)
     return {"coin_usdt": usdt_res, "coin_btc": btc_res}
 
 
@@ -132,16 +125,12 @@ def read_analysis_series(
     *, symbol: str, interval: str, market: str, cache_dir: str,
     limit: Optional[int] = None, timeout: Optional[int] = None, proxy: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    if timeout is None:
-        return read_cached_ohlcv(symbol, interval, market=market, cache_dir=cache_dir, limit=limit)
-    result = read_cached_ohlcv(symbol, interval, market=market, cache_dir=cache_dir)
-    if result and detect_candle_gaps(result["candles"], interval):
-        try:
-            result = repair_cached_ohlcv(result, symbol, interval, market, cache_dir, timeout, proxy)
-        except OSError:
-            # The cached series can still be returned with its existing gap report.
-            pass
-    return _slice_result(result, limit) if result is not None and limit else result
+    bg = get_active_bg()
+    if bg is not None and bg.running:
+        live = bg.get_live_candles(market, symbol, interval, limit=limit)
+        if live is not None and (limit is None or len(live.get("candles", [])) >= limit):
+            return live
+    return read_cached_ohlcv(symbol, interval, market=market, cache_dir=cache_dir, limit=limit)
 
 
 def read_analysis_intervals(

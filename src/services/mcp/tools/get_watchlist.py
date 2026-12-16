@@ -71,14 +71,8 @@ def run(
                     latest_order = order
                 if symbol_filter is not None:
                     cache_details[iv] = {"candle_count": count, "fetched_at_utc": fetched_at}
-            if sym != "BTCUSDT":
-                btc_meta = read_cached_ratio_meta(
-                    numerator=sym,
-                    denominator="BTCUSDT",
-                    interval=iv,
-                    market=market,
-                    cache_dir=cache_dir,
-                )
+            if sym != "BTCUSDT" and meta and count > 0:
+                btc_meta = read_cached_meta("BTCUSDT", iv, market=market, cache_dir=cache_dir)
                 if btc_meta and int(btc_meta.get("count") or 0) > 0:
                     cached_btc_pair_intervals.append(iv)
 

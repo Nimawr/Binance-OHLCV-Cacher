@@ -48,18 +48,26 @@ def watchlist_listener(cache_dir: str) -> Iterator[Optional[socket.socket]]:
                 pass
 
 
-def read_watchlist_ticks(sock: socket.socket, ticks: Dict[str, Any]) -> None:
+def read_watchlist_ticks(sock: socket.socket, ticks: Dict[str, Any]) -> Optional[int]:
     # Limit draining under load so the terminal can still draw and read keys.
+    max_msgs: Optional[int] = None
     for _ in range(256):
         try:
             raw = sock.recv(1024)
         except OSError:
             break
         try:
-            key, close, updated_at_ms = json.loads(raw)
+            parsed = json.loads(raw)
+            if not isinstance(parsed, list) or len(parsed) < 3:
+                continue
+            key, close, updated_at_ms = parsed[0], parsed[1], parsed[2]
+            msgs = parsed[3] if len(parsed) >= 4 and type(parsed[3]) is int else None
             if not isinstance(key, str) or type(updated_at_ms) is not int or type(close) not in (int, float):
                 continue
         except (ValueError, TypeError):
             continue
         if updated_at_ms >= ticks.get(key, {}).get("updated_at_ms", 0):
             ticks[key] = {"close": close, "updated_at_ms": updated_at_ms}
+        if msgs is not None and (max_msgs is None or msgs > max_msgs):
+            max_msgs = msgs
+    return max_msgs

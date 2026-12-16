@@ -7,7 +7,8 @@ import urllib.parse
 from http import HTTPStatus
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.cache import read_cached_ohlcv, read_cached_ratio_ohlcv, sync_ratio_to_cache
+from core.cache import read_cached_ohlcv
+from network.rest import _compute_ratio_result
 from core.cache.storage import _result_with_candles
 from core.config import APP_VERSION, normalize_interval, normalize_symbol
 from core.formatters import compact_ohlcv_payload
@@ -225,43 +226,35 @@ def _handle_ohlcv(ctx: _LocalApiContext, path: str, qs: Dict[str, List[str]]) ->
     read_limit = None if closed_only else (limit if limit > 0 else None)
     if vs_raw:
         den = normalize_symbol(vs_raw)
-        res = read_cached_ratio_ohlcv(
-            numerator=sym,
-            denominator=den,
-            interval=iv,
-            market=market,
-            cache_dir=ctx.cache_dir,
-            limit=read_limit,
-        )
-        if res is None and den == "BTCUSDT":
-            sync_ratio_to_cache(
-                numerator=sym,
-                denominator="BTCUSDT",
-                interval=iv,
-                market=market,
-                cache_dir=ctx.cache_dir,
-            )
-            res = read_cached_ratio_ohlcv(
-                numerator=sym,
-                denominator=den,
-                interval=iv,
-                market=market,
-                cache_dir=ctx.cache_dir,
-                limit=read_limit,
-            )
+        res = None
+        if ctx.bg is not None and ctx.bg.running:
+            res = ctx.bg.get_live_ratio_candles(market, sym, den, iv, limit=read_limit)
+            if res is not None and read_limit is not None and len(res.get("candles", [])) < read_limit:
+                res = None
+        if res is None:
+            num_res = read_cached_ohlcv(sym, iv, market=market, cache_dir=ctx.cache_dir, limit=read_limit)
+            den_res = read_cached_ohlcv(den, iv, market=market, cache_dir=ctx.cache_dir, limit=read_limit)
+            if num_res and den_res:
+                res = _compute_ratio_result(num_res, den_res)
         if res is None:
             return HTTPStatus.NOT_FOUND, {"error": f"No cached ratio for {sym}/{den} {iv} ({market})."}
         res = _apply_ohlcv_window(res, limit, closed_only)
         assert res is not None
         return HTTPStatus.OK, compact_ohlcv_payload(res) if fmt == "compact" else res
 
-    res = read_cached_ohlcv(
-        symbol=sym,
-        interval=iv,
-        market=market,
-        cache_dir=ctx.cache_dir,
-        limit=read_limit,
-    )
+    res = None
+    if ctx.bg is not None and ctx.bg.running:
+        res = ctx.bg.get_live_candles(market, sym, iv, limit=read_limit)
+        if res is not None and read_limit is not None and len(res.get("candles", [])) < read_limit:
+            res = None
+    if res is None:
+        res = read_cached_ohlcv(
+            symbol=sym,
+            interval=iv,
+            market=market,
+            cache_dir=ctx.cache_dir,
+            limit=read_limit,
+        )
     if res is None:
         return HTTPStatus.NOT_FOUND, {"error": f"No cached candles for {sym} {iv} ({market})."}
     res = _apply_ohlcv_window(res, limit, closed_only)

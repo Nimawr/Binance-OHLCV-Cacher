@@ -24,9 +24,11 @@ from .storage import (
     _cache_file_path,
     _candle_write_lock,
     _ratio_cache_file_path,
+    _read_cache_json_file,
     _slice_result,
     read_cached_ohlcv,
     read_cached_ratio_ohlcv,
+    write_historical_chunks,
 )
 
 
@@ -36,22 +38,10 @@ def sync_ratio_to_cache(
     interval: str = "1h",
     market: str = "futures",
     cache_dir: str = DEFAULT_CACHE_DIR,
+    cache_limit: int = DEFAULT_CACHE_LIMIT,
 ) -> Optional[Path]:
-    """Compute synthetic ratio from cached numerator & denominator OHLCV and write it to disk."""
-    num_sym = normalize_symbol(numerator)
-    den_sym = normalize_symbol(denominator)
-    iv = normalize_interval(interval)
-    if num_sym == den_sym:
-        return None
-    num_res = read_cached_ohlcv(num_sym, iv, market=market, cache_dir=cache_dir)
-    den_res = read_cached_ohlcv(den_sym, iv, market=market, cache_dir=cache_dir)
-    if not num_res or not den_res:
-        return None
-    ratio_res = _compute_ratio_result(num_res, den_res)
-    out_path = _ratio_cache_file_path(cache_dir, market, num_sym, den_sym, iv)
-    with _candle_write_lock(out_path):
-        _atomic_write_json(out_path, ratio_res)
-    return out_path
+    """Ratios are computed in-memory / on-the-fly without writing disk ratio files."""
+    return None
 
 
 def sync_ohlcv_to_cache(
@@ -79,20 +69,14 @@ def sync_ohlcv_to_cache(
         existing, norm_symbol, norm_interval, market_key, cache_limit, max_age_sec, timeout, proxy,
     )
     if status != "fresh_cache":
-        with _candle_write_lock(path):
-            latest = read_cached_ohlcv(norm_symbol, norm_interval, market=market_key, cache_dir=cache_dir)
-            if latest and latest != existing:
-                baseline = {c["timestamp"]: c for c in (existing or {"candles": []})["candles"]}
-                merged = {c["timestamp"]: c for c in result["candles"]}
-                for candle in latest["candles"]:
-                    ts = candle["timestamp"]
-                    if candle != baseline.get(ts) and (candle.get("is_closed") or not merged.get(ts, {}).get("is_closed")):
-                        merged[ts] = candle
-                candles = [merged[ts] for ts in sorted(merged)]
-                if cache_limit > 0:
-                    candles = candles[-cache_limit:]
-                result = _build_repaired_result(result, candles, norm_symbol, norm_interval, market_key)
-            _atomic_write_json(path, result)
+        write_historical_chunks(
+            norm_symbol,
+            norm_interval,
+            market_key,
+            cache_dir,
+            result["candles"],
+            compress=True,
+        )
     return result, status
 
 
@@ -312,6 +296,7 @@ def sync_watchlist(
                         interval=iv,
                         market=market,
                         cache_dir=cache_dir,
+                        cache_limit=cache_limit,
                     )
                     if ratio_path is not None:
                         ratios_cached += 1

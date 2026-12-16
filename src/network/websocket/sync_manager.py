@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import sys
 import threading
 import time
 from queue import Empty, SimpleQueue
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.cache import (
-    _atomic_write_json,
-    _cache_file_path,
-    _ratio_cache_file_path,
+    append_closed_candles_to_chunk,
     detect_candle_gaps,
     read_cached_ohlcv,
 )
@@ -22,7 +22,7 @@ from core.config import (
     normalize_interval,
     normalize_symbol,
 )
-from core.cache.storage import _candle_write_lock, _publish_staged_json, _stage_json_write
+from core.cache.storage import _result_with_candles, clear_json_cache
 from network.rest import _build_meta, _compute_ratio_result
 from .cache_repair import CacheRepairResult, _file_stamp, repair_cached_series
 from .client import _MiniWebSocket
@@ -30,6 +30,18 @@ from .client import _MiniWebSocket
 _CACHE_CHECK_INTERVAL_SEC = 60.0
 _WS_PING_IDLE_SEC = 25.0
 _WS_PONG_TIMEOUT_SEC = 15.0
+
+
+_ACTIVE_BG: Optional["_BackgroundSyncManager"] = None
+
+
+def set_active_bg(bg: Optional["_BackgroundSyncManager"]) -> None:
+    global _ACTIVE_BG
+    _ACTIVE_BG = bg
+
+
+def get_active_bg() -> Optional["_BackgroundSyncManager"]:
+    return _ACTIVE_BG
 
 
 class _BackgroundSyncManager:
@@ -47,6 +59,10 @@ class _BackgroundSyncManager:
         self._ratio_write_lock = threading.Lock()
         self._lock = threading.Lock()
         self._live_ticks: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._mem_candles: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._mem_ratios: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._flushed_closed_ts: Dict[Tuple[str, str, str], int] = {}
+        self._force_flush: set[Tuple[str, str, str]] = set()
         self._cache_repairs: set[str] = set()
         self._cache_repair_errors: Dict[str, str] = {}
         self._written_stamps: Dict[Tuple[str, str, str], Tuple[int, int, int]] = {}
@@ -75,12 +91,75 @@ class _BackgroundSyncManager:
         with self._lock:
             return {f"{m}:{s}:{iv}": dict(v) for (m, s, iv), v in self._live_ticks.items()}
 
+    def get_live_candles(
+        self,
+        market: str,
+        symbol: str,
+        interval: str,
+        limit: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return a thread-safe snapshot of in-memory live candles for (market, symbol, interval)."""
+        key = (market.strip().lower(), normalize_symbol(symbol), normalize_interval(interval))
+        with self._lock:
+            entry = self._mem_candles.get(key)
+            if not entry or not entry.get("candles"):
+                return None
+            candles = entry["candles"]
+            if limit is not None and limit > 0 and len(candles) > limit:
+                candles = candles[-limit:]
+            copied = [dict(c) for c in candles]
+            meta = dict(entry.get("meta") or {})
+        return _result_with_candles({"meta": meta, "candles": []}, copied)
+
+    def _refresh_mem_ratios_locked(self, market: str, sym: str, iv: str) -> None:
+        """Update cached COIN/BTCUSDT ratio series in RAM (caller holds self._lock)."""
+        if sym == "BTCUSDT":
+            den = self._mem_candles.get((market, "BTCUSDT", iv))
+            if not den or not den.get("candles"):
+                return
+            for (m, s, interval), num in list(self._mem_candles.items()):
+                if m == market and interval == iv and s != "BTCUSDT" and num.get("candles"):
+                    self._mem_ratios[(market, s, iv)] = _compute_ratio_result(num, den)
+        else:
+            num = self._mem_candles.get((market, sym, iv))
+            den = self._mem_candles.get((market, "BTCUSDT", iv))
+            if num and den and num.get("candles") and den.get("candles"):
+                self._mem_ratios[(market, sym, iv)] = _compute_ratio_result(num, den)
+
+    def get_live_ratio_candles(
+        self,
+        market: str,
+        numerator: str,
+        denominator: str = "BTCUSDT",
+        interval: str = "1h",
+        limit: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return cached RAM ratio if available, or compute on-the-fly from in-memory RAM series."""
+        mkt = market.strip().lower()
+        num_sym = normalize_symbol(numerator)
+        den_sym = normalize_symbol(denominator)
+        iv = normalize_interval(interval)
+        if den_sym == "BTCUSDT":
+            with self._lock:
+                cached = self._mem_ratios.get((mkt, num_sym, iv))
+                if cached and cached.get("candles"):
+                    candles = cached["candles"]
+                    if limit is not None and limit > 0 and len(candles) > limit:
+                        candles = candles[-limit:]
+                    return _result_with_candles({"meta": dict(cached["meta"]), "candles": []}, [dict(c) for c in candles])
+        num_res = self.get_live_candles(mkt, num_sym, iv, limit=limit)
+        den_res = self.get_live_candles(mkt, den_sym, iv, limit=limit)
+        if not num_res or not den_res:
+            return None
+        return _compute_ratio_result(num_res, den_res)
+
     def start(self) -> bool:
         with self._lock:
             if self._thread and self._thread.is_alive():
                 return False
             self._stop_event.clear()
             self.running = True
+            set_active_bg(self)
             self._thread = threading.Thread(
                 target=self._loop,
                 daemon=True,
@@ -150,6 +229,17 @@ class _BackgroundSyncManager:
             return "no candles available after REST sync"
         mem[repair.key] = {"meta": repair.repaired["meta"], "candles": candles}
         dirty.add(repair.key)
+        params = self._get_sync_params()
+        market = params["market"].strip().lower()
+        if repair.repaired is not repair.baseline:
+            self._force_flush.add((market, repair.key[0], repair.key[1]))
+        with self._lock:
+            self._mem_candles[(market, repair.key[0], repair.key[1])] = {
+                "meta": dict(repair.repaired["meta"]),
+                "candles": list(candles),
+            }
+            if params.get("cache_ratio"):
+                self._refresh_mem_ratios_locked(market, repair.key[0], repair.key[1])
 
         gaps = detect_candle_gaps(candles, repair.key[1])
         if gaps:
@@ -165,71 +255,41 @@ class _BackgroundSyncManager:
     ) -> None:
         if not dirty:
             return
-        market = params["market"]
+        market = params["market"].strip().lower()
         cache_dir = params["cache_dir"]
-        cache_ratio = params["cache_ratio"]
+        compress = bool(params.get("compress_history", True))
         now_ms = int(time.time() * 1000)
-
-        dirty_ivs_for_btc: set = set()
         dirty_syms: List[Tuple[str, str]] = list(dirty)
+        flushed_any = False
 
         for sym, iv in dirty_syms:
             entry = mem.get((sym, iv))
             if not entry or not entry.get("candles"):
                 continue
-            path = _cache_file_path(cache_dir, market, sym, iv)
-            stamp_key = (market, sym, iv)
-            with _candle_write_lock(path):
-                candles = entry["candles"]
-                cur_stamp = _file_stamp(path)
-                prev_stamp = self._written_stamps.get(stamp_key)
-                if cur_stamp is not None and cur_stamp != prev_stamp:
-                    on_disk = read_cached_ohlcv(sym, iv, market=market, cache_dir=cache_dir)
-                    if on_disk:
-                        # An external writer (e.g. MCP gap repair) updated the file since our last flush.
-                        merged = {c["timestamp"]: c for c in candles}
-                        for candle in on_disk["candles"]:
-                            ts = candle["timestamp"]
-                            if ts >= candles[0]["timestamp"]:
-                                live = merged.get(ts)
-                                if live is None or (candle.get("is_closed") and not live.get("is_closed")):
-                                    merged[ts] = candle
-                        candles = [merged[ts] for ts in sorted(merged)]
-                        if params["cache_limit"] > 0:
-                            candles = candles[-params["cache_limit"]:]
-                        entry["candles"] = candles
-                endpoint = entry.get("meta", {}).get("endpoint", f"wss://{market}")
-                entry["meta"] = _build_meta(candles, market, endpoint, sym, iv, now_ms)
-                _atomic_write_json(path, entry)
-                new_stamp = _file_stamp(path)
-                if new_stamp is not None:
-                    self._written_stamps[stamp_key] = new_stamp
-            if sym == "BTCUSDT":
-                dirty_ivs_for_btc.add(iv)
+            candles = entry["candles"]
+            if params["cache_limit"] > 0 and len(candles) > params["cache_limit"]:
+                candles = candles[-params["cache_limit"]:]
+                entry["candles"] = candles
 
-        has_btc = "BTCUSDT" in [normalize_symbol(s) for s in params["symbols"]]
-        if cache_ratio and has_btc:
-            ratio_targets: set = set()
-            for sym, iv in dirty_syms:
-                if sym != "BTCUSDT":
-                    ratio_targets.add((sym, iv))
-            for iv in dirty_ivs_for_btc:
-                for sym, cached_iv in mem.keys():
-                    if sym != "BTCUSDT" and cached_iv == iv:
-                        ratio_targets.add((sym, iv))
-            for sym, iv in ratio_targets:
-                num_res = mem.get((sym, iv))
-                den_res = mem.get(("BTCUSDT", iv))
-                if num_res and den_res and num_res.get("candles") and den_res.get("candles"):
-                    ratio_res = _compute_ratio_result(num_res, den_res)
-                    ratio_path = _ratio_cache_file_path(cache_dir, market, sym, "BTCUSDT", iv)
-                    with _stage_json_write(ratio_path, ratio_res) as staged:
-                        with self._ratio_write_lock, _candle_write_lock(ratio_path):
-                            _publish_staged_json(staged, ratio_path)
+            stamp_key = (market, sym, iv)
+            force_sync = stamp_key in self._force_flush
+            last_flushed = self._flushed_closed_ts.get(stamp_key, -1)
+            new_closed = [
+                c for c in candles
+                if c.get("is_closed") and (force_sync or int(c["timestamp"]) > last_flushed)
+            ]
+            if new_closed:
+                append_closed_candles_to_chunk(
+                    sym, iv, market, cache_dir, new_closed, compress=compress,
+                )
+                self._flushed_closed_ts[stamp_key] = max(last_flushed, int(new_closed[-1]["timestamp"]))
+                flushed_any = True
+            self._force_flush.discard(stamp_key)
 
         dirty.difference_update(dirty_syms)
         with self._lock:
-            self.cycles += 1
+            if flushed_any:
+                self.cycles += 1
             self.last_sync_utc = ms_to_iso(now_ms)
         self._emit_ws_event()
 
@@ -289,9 +349,17 @@ class _BackgroundSyncManager:
                 dirty.add((sym, iv))
 
         now_ms = int(time.time() * 1000)
-        candle_count = len(mem[(sym, iv)]["candles"])
+        mem_snapshot = list(mem[(sym, iv)]["candles"])
+        mem_meta = dict(mem[(sym, iv)].get("meta") or {})
+        candle_count = len(mem_snapshot)
         with self._lock:
             self.messages += 1
+            self._mem_candles[(market, sym, iv)] = {
+                "meta": mem_meta,
+                "candles": mem_snapshot,
+            }
+            if self._get_sync_params().get("cache_ratio"):
+                self._refresh_mem_ratios_locked(market, sym, iv)
             self._live_ticks[(market, sym, iv)] = {
                 "close": candle["close"],
                 "updated_at_ms": now_ms,
@@ -306,6 +374,8 @@ class _BackgroundSyncManager:
         try:
             self._run_connections()
         finally:
+            if get_active_bg() is self:
+                set_active_bg(None)
             with self._lock:
                 self.running = False
                 self.connected = False
@@ -402,7 +472,10 @@ class _BackgroundSyncManager:
 
                 self._repair_thread = threading.Thread(
                     target=repair_cached_series,
-                    args=(params, pairs, cancel, self._stop_event, repairs, publish_pending, self._ratio_write_lock),
+                    args=(
+                        params, pairs, cancel, self._stop_event, repairs,
+                        publish_pending, self._ratio_write_lock, self.get_live_candles,
+                    ),
                     daemon=True,
                     name="ohlcv-cache-repair",
                 )
@@ -428,14 +501,27 @@ class _BackgroundSyncManager:
                     saved_on_flush.clear()
                     mem.clear()
                     dirty.clear()
-                    self._written_stamps.clear()
+                    self._flushed_closed_ts.clear()
+                    with self._lock:
+                        self._mem_candles.clear()
+                        self._mem_ratios.clear()
+                    clear_json_cache()
+                    gc.collect()
                     for sym, iv in pairs:
-                        cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=params["cache_dir"])
+                        cached = read_cached_ohlcv(
+                            sym, iv, market=market, cache_dir=params["cache_dir"],
+                            limit=params["cache_limit"] if params["cache_limit"] > 0 else None,
+                        )
                         if cached and cached["candles"]:
                             mem[(sym, iv)] = cached
-                            st = _file_stamp(_cache_file_path(params["cache_dir"], market, sym, iv))
-                            if st is not None:
-                                self._written_stamps[(market, sym, iv)] = st
+                            with self._lock:
+                                self._mem_candles[(market, sym, iv)] = {
+                                    "meta": dict(cached.get("meta") or {}),
+                                    "candles": list(cached["candles"]),
+                                }
+                            closed_list = [c for c in cached["candles"] if c.get("is_closed")]
+                            if closed_list:
+                                self._flushed_closed_ts[(market, sym, iv)] = int(closed_list[-1]["timestamp"])
                     next_cache_check = 0.0
                     backoff = 2.0
                     active_config = config
@@ -523,12 +609,25 @@ class _BackgroundSyncManager:
             ws_uptime_sec: Optional[float] = None
             if self.connected and self.connected_since is not None:
                 ws_uptime_sec = max(0.0, time.monotonic() - self.connected_since)
+            cache_ram_bytes = 0
+            sample_candle_bytes: Optional[int] = None
+            for entry in (*self._mem_candles.values(), *self._mem_ratios.values()):
+                candles = entry.get("candles") or []
+                cache_ram_bytes += sys.getsizeof(candles)
+                if candles:
+                    if sample_candle_bytes is None:
+                        c0 = candles[0]
+                        sample_candle_bytes = sys.getsizeof(c0) + sum(
+                            sys.getsizeof(k) + sys.getsizeof(v) for k, v in c0.items()
+                        )
+                    cache_ram_bytes += len(candles) * sample_candle_bytes
             return {
                 "running": self.running,
                 "connected": self.connected,
                 "ws_uptime_sec": ws_uptime_sec,
                 "cycles": self.cycles,
                 "messages": self.messages,
+                "cache_ram_bytes": cache_ram_bytes,
                 "last_sync_utc": self.last_sync_utc,
                 "last_error": self.last_error,
                 "cache_repairs": sorted(self._cache_repairs),

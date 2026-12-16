@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from core.cache import _atomic_write_json, _load_interactive_state
+from core.cache import _atomic_write_json, _load_interactive_state, get_current_rss_bytes
 from core.config import DEFAULT_CACHE_DIR, DEFAULT_CACHE_LIMIT, ms_to_iso
 from network.websocket import _BackgroundSyncManager
 from services.api import _LocalApiServerManager
@@ -27,7 +27,7 @@ from .state import (
     tui_pid_path,
 )
 
-_STATUS_WRITE_INTERVAL_SEC = 3.0
+_STATUS_WRITE_INTERVAL_SEC = 1.0
 
 
 def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = False) -> int:
@@ -97,7 +97,10 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
     def _publish_tick(market: str, symbol: str, interval: str, close: float, updated_at_ms: int) -> None:
         port = live_port
         if port is not None:
-            payload = json.dumps([f"{market}:{symbol}:{interval}", close, updated_at_ms], separators=(",", ":"))
+            payload = json.dumps(
+                [f"{market}:{symbol}:{interval}", close, updated_at_ms, bg.messages],
+                separators=(",", ":"),
+            )
             try:
                 live_socket.sendto(payload.encode(), ("127.0.0.1", port))
             except OSError:
@@ -186,6 +189,7 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
                 mcp_mgr.port if mcp_mgr.running else want_mcp_port,
                 mcp_mgr.last_error,
             )
+            ram_bytes = get_current_rss_bytes()
             if status_sig != last_status_sig or (now_mono - last_status_write) >= _STATUS_WRITE_INTERVAL_SEC:
                 _atomic_write_json(
                     status_file,
@@ -193,6 +197,7 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
                         "pid": os.getpid(),
                         "uptime_sec": max(0.0, now_mono - daemon_started_mono),
                         "updated_at_ms": int(time.time() * 1000),
+                        "ram_bytes": ram_bytes,
                         "ws": snap,
                         "api_running": api_mgr.running,
                         "api_port": api_mgr.port if api_mgr.running else want_port,

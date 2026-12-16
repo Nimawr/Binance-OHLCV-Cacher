@@ -94,6 +94,18 @@ def _clear_screen() -> None:
         sys.stdout.flush()
 
 
+def _enter_alt_screen() -> None:
+    if sys.stdout.isatty():
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[H")
+        sys.stdout.flush()
+
+
+def _exit_alt_screen() -> None:
+    if sys.stdout.isatty():
+        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+
+
 def _parse_posix_key_bytes(fd: int, data: bytes) -> str:
     if not data:
         raise EOFError
@@ -110,6 +122,42 @@ def _parse_posix_key_bytes(fd: int, data: bytes) -> str:
             r, _, _ = select.select([fd], [], [], 0.03)
             if r:
                 data = data + os.read(fd, 31)
+        if data.startswith(b"\x1b[<"):
+            while data[-1:] not in (b"M", b"m"):
+                r, _, _ = select.select([fd], [], [], 0.02)
+                if not r:
+                    break
+                chunk = os.read(fd, 64)
+                if not chunk:
+                    break
+                data = data + chunk
+            semi = data.find(b";", 3)
+            if semi > 3:
+                try:
+                    btn = int(data[3:semi])
+                except ValueError:
+                    return "NOOP"
+                if btn == 64:
+                    return "WHEEL_UP"
+                if btn == 65:
+                    return "WHEEL_DOWN"
+            return "NOOP"
+        if data.startswith(b"\x1b[M"):
+            if len(data) < 6:
+                r, _, _ = select.select([fd], [], [], 0.02)
+                if r:
+                    data = data + os.read(fd, 32)
+            if len(data) >= 4:
+                cb = data[3]
+                if cb == 96:
+                    return "WHEEL_UP"
+                if cb == 97:
+                    return "WHEEL_DOWN"
+            return "NOOP"
+        if data.startswith(b"\x1b[5~"):
+            return "PGUP"
+        if data.startswith(b"\x1b[6~"):
+            return "PGDN"
         if len(data) >= 3 and data[1:2] in (b"[", b"O"):
             code = data[2:3]
             return {b"A": "UP", b"B": "DOWN", b"C": "RIGHT", b"D": "LEFT"}.get(code, "ESC")
@@ -139,7 +187,7 @@ def _read_key() -> str:
         old = termios.tcgetattr(fd)
         try:
             tty.setraw(fd)
-            data = os.read(fd, 32)
+            data = os.read(fd, 256)
             return _parse_posix_key_bytes(fd, data)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
@@ -233,7 +281,7 @@ def _wait_key_timeout(
             r, _, _ = select.select(fds, [], [], timeout_sec)
             if not r or fd not in r:
                 return None
-            data = os.read(fd, 32)
+            data = os.read(fd, 256)
             return _parse_posix_key_bytes(fd, data)
         old = termios.tcgetattr(fd)
         try:
@@ -241,7 +289,7 @@ def _wait_key_timeout(
             r, _, _ = select.select(fds, [], [], timeout_sec)
             if not r or fd not in r:
                 return None
-            data = os.read(fd, 32)
+            data = os.read(fd, 256)
             return _parse_posix_key_bytes(fd, data)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import email.utils
 import http.client
 import io
 import json
@@ -11,7 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from core.config import (
     FUTURES_ENDPOINTS,
@@ -26,6 +27,86 @@ from network.proxy import resolve_http_proxy
 
 _SSL_CONTEXT = ssl.create_default_context()
 _HTTP_POOL = threading.local()
+
+_MARKET_WEIGHT_LIMITS: Dict[str, int] = {
+    "spot": 6000,
+    "futures": 2400,
+}
+_WEIGHT_LOCK = threading.Lock()
+_WEIGHT_STATE: Dict[str, Dict[str, Any]] = {
+    "spot": {"used": 0, "limit": 6000, "updated_at": 0.0},
+    "futures": {"used": 0, "limit": 2400, "updated_at": 0.0},
+}
+_CLOCK_LOCK = threading.Lock()
+_SERVER_TIME_OFFSET_MS: int = 0
+
+
+def _record_server_clock(headers: Any) -> None:
+    """Update estimated (server_ms - local_ms) offset from HTTP Date header."""
+    global _SERVER_TIME_OFFSET_MS
+    if not headers:
+        return
+    date_hdr = headers.get("Date") or headers.get("date")
+    if not date_hdr:
+        return
+    try:
+        dt = email.utils.parsedate_to_datetime(str(date_hdr).strip())
+        if dt is None:
+            return
+        server_ms = int(dt.timestamp() * 1000)
+        local_ms = int(time.time() * 1000)
+        with _CLOCK_LOCK:
+            _SERVER_TIME_OFFSET_MS = server_ms - local_ms
+    except Exception:
+        pass
+
+
+def get_server_now_ms() -> int:
+    """Return current UTC milliseconds adjusted for observed Binance server clock offset."""
+    with _CLOCK_LOCK:
+        offset = _SERVER_TIME_OFFSET_MS
+    return int(time.time() * 1000) + offset
+
+
+def _infer_market_from_url(url: str) -> str:
+    return "futures" if "/fapi/" in url or "/dapi/" in url else "spot"
+
+
+def _record_used_weight(url: str, headers: Any) -> None:
+    if not headers:
+        return
+    raw = headers.get("X-MBX-USED-WEIGHT-1M") or headers.get("x-mbx-used-weight-1m")
+    if raw is None:
+        return
+    try:
+        used = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return
+    market = _infer_market_from_url(url)
+    with _WEIGHT_LOCK:
+        _WEIGHT_STATE[market]["used"] = used
+        _WEIGHT_STATE[market]["updated_at"] = time.time()
+
+
+def get_rate_limit_status(market: str = "futures") -> Dict[str, Any]:
+    """Return the latest observed 1-minute IP weight usage for a market."""
+    key = "futures" if market.strip().lower() == "futures" else "spot"
+    with _WEIGHT_LOCK:
+        st = dict(_WEIGHT_STATE[key])
+    # Reset stale weight if last observation was in a previous minute window.
+    if st["updated_at"] > 0 and int(st["updated_at"] // 60) < int(time.time() // 60):
+        st["used"] = 0
+    return st
+
+
+def _throttle_if_near_limit(market: str, threshold_ratio: float = 0.80) -> None:
+    """Sleep until the next minute boundary if observed 1m weight exceeds threshold_ratio."""
+    st = get_rate_limit_status(market)
+    limit = st["limit"]
+    if st["used"] >= int(limit * threshold_ratio):
+        now = time.time()
+        sleep_sec = max(0.2, min(60.0, 60.0 - (now % 60.0) + 0.25))
+        time.sleep(sleep_sec)
 
 
 def _build_opener(proxy: Optional[str]) -> urllib.request.OpenerDirector:
@@ -95,6 +176,8 @@ def _http_get_json(
         req = urllib.request.Request(full_url, headers=proxy_headers)
         opener = _build_opener(proxy)
         with opener.open(req, timeout=timeout) as resp:
+            _record_used_weight(full_url, resp.headers)
+            _record_server_clock(resp.headers)
             return json.loads(resp.read().decode("utf-8"))
 
     parsed = urllib.parse.urlsplit(full_url)
@@ -115,6 +198,8 @@ def _http_get_json(
                 continue
             raise
 
+        _record_used_weight(full_url, resp.headers)
+        _record_server_clock(resp.headers)
         if resp.status >= 400:
             if resp.status >= 500 or resp.will_close:
                 _drop_pooled_connection(scheme, host, port)
@@ -134,8 +219,10 @@ def _fetch_batch(
 ) -> Tuple[List[List[Any]], str]:
     last_error: Optional[Exception] = None
     for endpoint in endpoints:
+        market_key = _infer_market_from_url(endpoint)
         for attempt in range(4):
             try:
+                _throttle_if_near_limit(market_key)
                 data = _http_get_json(endpoint, params, timeout=timeout, proxy=proxy)
                 if isinstance(data, list):
                     return data, endpoint
@@ -296,9 +383,19 @@ def fetch_ohlcv(
     dedup: Dict[int, List[Any]] = {int(row[0]): row for row in raw_rows}
     sorted_rows = [dedup[k] for k in sorted(dedup.keys())]
 
-    now_ms = int(time.time() * 1000)
+    now_ms = get_server_now_ms()
+    candles = rows_to_candles(sorted_rows, now_ms=now_ms)
+
+    meta = _build_meta(candles, market_key, used_endpoint, norm_symbol, norm_interval, now_ms)
+    return {"meta": meta, "candles": candles}
+
+
+def rows_to_candles(raw_rows: List[List[Any]], now_ms: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Convert raw Binance kline rows (REST or CSV) into normalized candle dicts."""
+    if now_ms is None:
+        now_ms = get_server_now_ms()
     candles: List[Dict[str, Any]] = []
-    for row in sorted_rows:
+    for row in raw_rows:
         open_time = int(row[0])
         close_time = int(row[6])
         candles.append(
@@ -315,9 +412,66 @@ def fetch_ohlcv(
                 "is_closed": close_time < now_ms,
             }
         )
+    return candles
 
-    meta = _build_meta(candles, market_key, used_endpoint, norm_symbol, norm_interval, now_ms)
-    return {"meta": meta, "candles": candles}
+
+def iter_historical_klines_backward(
+    symbol: str,
+    interval: str,
+    market: str = "futures",
+    start_ms: Optional[int] = None,
+    end_ms: Optional[int] = None,
+    batch_limit: int = 1000,
+    timeout: int = 15,
+    proxy: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Iterator[Tuple[List[Dict[str, Any]], str, int]]:
+    """
+    Yield (candles_batch, used_endpoint, observed_weight) walking backward from end_ms to start_ms.
+    Uses batch_limit=1000 by default (optimal 200 candles/weight on Futures, 500 on Spot).
+    """
+    norm_symbol = normalize_symbol(symbol)
+    norm_interval = normalize_interval(interval)
+    market_key = market.strip().lower()
+    if market_key not in ("spot", "futures"):
+        raise ValueError("Market must be 'spot' or 'futures'.")
+
+    endpoints = SPOT_ENDPOINTS if market_key == "spot" else FUTURES_ENDPOINTS
+    effective_limit = max(1, min(1000, int(batch_limit)))
+    cursor_end = end_ms if end_ms is not None else int(time.time() * 1000)
+
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        if start_ms is not None and cursor_end < start_ms:
+            break
+
+        _throttle_if_near_limit(market_key)
+        params: Dict[str, Any] = {
+            "symbol": norm_symbol,
+            "interval": norm_interval,
+            "limit": effective_limit,
+            "endTime": cursor_end,
+        }
+        if start_ms is not None:
+            params["startTime"] = start_ms
+
+        batch, used_endpoint = _fetch_batch(endpoints, params, timeout=timeout, proxy=proxy)
+        if not batch:
+            break
+
+        candles = rows_to_candles(batch)
+        if start_ms is not None:
+            candles = [c for c in candles if c["timestamp"] >= start_ms]
+        weight_used = get_rate_limit_status(market_key)["used"]
+        if candles:
+            yield candles, used_endpoint, weight_used
+
+        first_ts = int(batch[0][0])
+        if len(batch) < effective_limit or (start_ms is not None and first_ts <= start_ms):
+            break
+        cursor_end = first_ts - 1
+        time.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------

@@ -12,21 +12,21 @@ from threading import Event, Lock
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.cache import (
-    _cache_file_path,
-    _ratio_cache_file_path,
     detect_candle_gaps,
+    detect_price_anomalies,
     read_cached_ohlcv,
-    read_cached_ratio_ohlcv,
 )
+from core.cache.gaps import _heal_anomalous_candles
+from core.cache.backfill import is_backfill_active
 from core.cache.storage import (
+    _atomic_write_json,
     _candle_write_lock,
-    _interval_cache_candidates,
-    _publish_staged_json,
-    _stage_json_write,
+    _manifest_file_path,
+    _read_manifest_file,
 )
 from core.cache.sync import _prepare_ohlcv_sync
 from core.config import _interval_to_ms
-from network.rest import _compute_ratio_result
+from network.rest import get_server_now_ms
 
 _LOG = logging.getLogger(__name__)
 _REPAIR_MAX_WORKERS = 4
@@ -48,64 +48,6 @@ def _file_stamp(path: Path) -> Optional[Tuple[int, int, int]]:
         return None
 
 
-def _ratio_matches_expected(existing: Optional[Dict[str, Any]], expected: Dict[str, Any]) -> bool:
-    if not existing or existing["candles"] != expected["candles"]:
-        return False
-    meta = existing["meta"]
-    return (
-        isinstance(meta, dict)
-        and isinstance(meta.get("fetched_at_utc"), str)
-        and all(
-            meta.get(key) == value
-            for key, value in expected["meta"].items()
-            if key not in ("endpoint", "fetched_at_utc")
-        )
-    )
-
-
-def _repair_cached_ratio(
-    market: str,
-    cache_dir: str,
-    symbol: str,
-    interval: str,
-    cancelled: Event,
-    stopped: Event,
-    ratio_write_lock: Lock,
-) -> None:
-    ratio_path = _ratio_cache_file_path(cache_dir, market, symbol, "BTCUSDT", interval)
-    inputs = tuple(
-        candidate
-        for path in (
-            _cache_file_path(cache_dir, market, symbol, interval),
-            _cache_file_path(cache_dir, market, "BTCUSDT", interval),
-            ratio_path,
-        )
-        for candidate in _interval_cache_candidates(path, interval)
-    )
-    expected_stamps = tuple(map(_file_stamp, inputs))
-    numerator = read_cached_ohlcv(symbol, interval, market=market, cache_dir=cache_dir)
-    denominator = read_cached_ohlcv("BTCUSDT", interval, market=market, cache_dir=cache_dir)
-    if not numerator or not denominator:
-        return
-    for series in (numerator, denominator):
-        if not series["candles"] or detect_candle_gaps(series["candles"], interval):
-            return
-
-    expected = _compute_ratio_result(numerator, denominator)
-    if not expected["candles"]:
-        return
-    existing = read_cached_ratio_ohlcv(symbol, "BTCUSDT", interval, market=market, cache_dir=cache_dir)
-    if _ratio_matches_expected(existing, expected):
-        return
-
-    with _stage_json_write(ratio_path, expected) as staged:
-        with ratio_write_lock, _candle_write_lock(ratio_path):
-            # The live writer may have published newer data while we serialized.
-            if cancelled.is_set() or stopped.is_set() or tuple(map(_file_stamp, inputs)) != expected_stamps:
-                return
-            _publish_staged_json(staged, ratio_path)
-
-
 def repair_cached_series(
     params: Dict[str, Any],
     pairs: List[Tuple[str, str]],
@@ -114,10 +56,11 @@ def repair_cached_series(
     results: SimpleQueue[CacheRepairResult],
     on_pending: Callable[[List[Tuple[str, str]]], None],
     ratio_write_lock: Lock,
+    get_mem_candles: Optional[Callable[[str, str, str, Optional[int]], Optional[Dict[str, Any]]]] = None,
 ) -> None:
     market = params["market"]
     cache_limit = params["cache_limit"]
-    min_len = min(cache_limit, 50) if cache_limit > 0 else 50
+    min_len = cache_limit if cache_limit > 0 else 50
 
     pending: List[Tuple[str, str]] = []
     checked: List[CacheRepairResult] = []
@@ -126,73 +69,93 @@ def repair_cached_series(
     for sym, iv in ordered_pairs:
         if cancelled.is_set() or stopped.is_set():
             return
+        if is_backfill_active(market, sym, iv):
+            continue
         try:
-            cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=params["cache_dir"])
+            in_ram = (
+                get_mem_candles(market, sym, iv, cache_limit if cache_limit > 0 else None)
+                if get_mem_candles is not None
+                else None
+            )
+            from_ram = in_ram is not None and bool(in_ram.get("candles"))
+            cached = in_ram if from_ram else read_cached_ohlcv(
+                sym, iv, market=market, cache_dir=params["cache_dir"],
+                limit=cache_limit if cache_limit > 0 else None,
+            )
             candles = cached["candles"] if cached else []
-            if len(candles) >= min_len and not detect_candle_gaps(candles, iv):
-                now_ms = int(time.time() * 1000)
+            manifest_path = _manifest_file_path(params["cache_dir"], market, sym, iv)
+            manifest = _read_manifest_file(manifest_path) if not from_ram else None
+            verified_ts = int(manifest.get("verified_until_ts") or 0) if manifest else 0
+            scan_start_idx = 0
+            if verified_ts > 0 and candles:
+                for idx, c in enumerate(candles):
+                    if int(c["timestamp"]) >= verified_ts:
+                        scan_start_idx = max(0, idx - 1)
+                        break
+            window = candles[scan_start_idx:]
+            bad_ts = detect_price_anomalies(window, iv) if candles else []
+            has_unclosed_past = any(not c.get("is_closed") for c in candles[:-1])
+            if len(candles) >= min_len and not detect_candle_gaps(candles, iv) and not bad_ts and not has_unclosed_past:
+                now_ms = get_server_now_ms()
                 interval_ms = _interval_to_ms(iv)
                 last_open_ms = int(candles[-1]["timestamp"])
-                fetched_ms = int(cached["meta"].get("fetched_at_ms") or 0)
-                if now_ms - last_open_ms < interval_ms or now_ms - fetched_ms < interval_ms:
-                    checked.append(CacheRepairResult((sym, iv)))
+                if now_ms - last_open_ms < interval_ms:
+                    if not from_ram:
+                        closed_ts = [int(c["timestamp"]) for c in candles if c.get("is_closed")]
+                        if closed_ts and manifest_path.is_file() and closed_ts[-1] > verified_ts:
+                            with _candle_write_lock(manifest_path):
+                                m = _read_manifest_file(manifest_path)
+                                if m is not None and int(m.get("verified_until_ts") or 0) < closed_ts[-1]:
+                                    m["verified_until_ts"] = closed_ts[-1]
+                                    _atomic_write_json(manifest_path, m)
+                    checked.append(
+                        CacheRepairResult((sym, iv))
+                        if from_ram
+                        else CacheRepairResult((sym, iv), baseline=cached, repaired=cached)
+                    )
                     healthy_series[(sym, iv)] = cached
                     continue
             pending.append((sym, iv))
         except Exception as exc:
             checked.append(CacheRepairResult((sym, iv), error=str(exc)))
 
-    ratio_pending: List[Tuple[str, str]] = []
-    if params["cache_ratio"]:
-        for sym, iv in pairs:
-            if cancelled.is_set() or stopped.is_set():
-                return
-            num = healthy_series.get((sym, iv))
-            den = healthy_series.get(("BTCUSDT", iv))
-            if sym == "BTCUSDT" or num is None or den is None:
-                continue
-            try:
-                expected = _compute_ratio_result(num, den)
-                if not expected["candles"]:
-                    continue
-                existing = read_cached_ratio_ohlcv(
-                    sym, "BTCUSDT", iv, market=market, cache_dir=params["cache_dir"],
-                )
-                if not _ratio_matches_expected(existing, expected):
-                    ratio_pending.append((sym, iv))
-            except Exception:
-                ratio_pending.append((sym, iv))
-    healthy_series.clear()
-
     if cancelled.is_set() or stopped.is_set():
         return
-    on_pending(
-        pending
-        + [(f"{sym}/BTCUSDT", iv) for sym, iv in ratio_pending]
-        + [result.key for result in checked if result.error]
-    )
+    on_pending(pending + [result.key for result in checked if result.error])
     for result in checked:
         results.put(result)
-
-    for sym, iv in ratio_pending:
-        if cancelled.is_set() or stopped.is_set():
-            return
-        ratio_key = (f"{sym}/BTCUSDT", iv)
-        try:
-            _repair_cached_ratio(market, params["cache_dir"], sym, iv, cancelled, stopped, ratio_write_lock)
-            results.put(CacheRepairResult(ratio_key))
-        except (OSError, KeyError, TypeError, ValueError) as exc:
-            _LOG.warning("Could not rebuild %s/BTCUSDT %s ratio cache: %s", sym, iv, exc)
-            results.put(CacheRepairResult(ratio_key, error=str(exc)))
 
     def _repair_one(sym: str, iv: str) -> Optional[CacheRepairResult]:
         if cancelled.is_set() or stopped.is_set():
             return None
         try:
-            cached = read_cached_ohlcv(sym, iv, market=market, cache_dir=params["cache_dir"])
+            cached = read_cached_ohlcv(
+                sym, iv, market=market, cache_dir=params["cache_dir"],
+                limit=cache_limit if cache_limit > 0 else None,
+            )
             repaired, _ = _prepare_ohlcv_sync(
                 cached, sym, iv, market, cache_limit, timeout=params["timeout"], proxy=params["proxy"],
             )
+            r_candles = repaired.get("candles") or []
+            manifest_path = _manifest_file_path(params["cache_dir"], market, sym, iv)
+            manifest = _read_manifest_file(manifest_path)
+            verified_ts = int(manifest.get("verified_until_ts") or 0) if manifest else 0
+            scan_start_idx = 0
+            if verified_ts > 0 and r_candles:
+                for idx, c in enumerate(r_candles):
+                    if int(c["timestamp"]) >= verified_ts:
+                        scan_start_idx = max(0, idx - 1)
+                        break
+            bad_ts = detect_price_anomalies(r_candles[scan_start_idx:], iv) if r_candles else []
+            if bad_ts:
+                merged_by_ts = {int(c["timestamp"]): c for c in r_candles}
+                if _heal_anomalous_candles(
+                    merged_by_ts, bad_ts, sym, iv, market, timeout=params["timeout"], proxy=params["proxy"],
+                ) > 0:
+                    repaired = {
+                        "meta": repaired["meta"],
+                        "candles": [merged_by_ts[ts] for ts in sorted(merged_by_ts)],
+                    }
             return CacheRepairResult((sym, iv), baseline=cached, repaired=repaired)
         except Exception as exc:
             return CacheRepairResult((sym, iv), error=str(exc))

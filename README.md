@@ -1,6 +1,6 @@
 ![Binance OHLCV Cacher Banner](assets/banner.png)
 
-# Binance OHLCV Cacher (v0.3.4)
+# Binance OHLCV Cacher (v0.4.0)
 
 A lightweight, **zero-dependency** Python tool for streaming and caching Binance **Spot** and **USD-M Futures** candlestick (OHLCV) data locally as JSON.
 
@@ -10,9 +10,10 @@ Manage your watchlist from an interactive Terminal UI (TUI), keep live data sync
 
 ## Screenshots
 
-![Watchlist](assets/WatchList.png)
-
-![MCP Chart](assets/Chart.png)
+| | |
+| :---: | :---: |
+| ![Home](assets/Home.png)<br>**Home** | ![Watchlist](assets/WatchList.png)<br>**Watchlist** |
+| ![History](assets/History.png)<br>**History** | ![MCP Chart](assets/Chart.png)<br>**MCP Chart** |
 
 ---
 
