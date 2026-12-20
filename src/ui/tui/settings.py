@@ -303,7 +303,6 @@ class _SettingsMixin:
         d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
         ws_on = bool((d_live or {}).get("ws", {}).get("running", False)) if d_status["running"] else self.bg.running
         params = self._sync_params()
-        ws_txt = _C.wrap("LIVE", BRIGHT_GREEN, BOLD) if ws_on else _C.wrap("OFF", RED)
 
         api_port = int(self.state.get("api_port", 8080))
         if d_status["running"]:
@@ -312,7 +311,6 @@ class _SettingsMixin:
         else:
             api_on = self.api_server.running
             shown_port = self.api_server.port if api_on else api_port
-        api_txt = _C.wrap(f"ON :{shown_port}", BRIGHT_GREEN, BOLD) if api_on else _C.wrap(f"OFF (:{shown_port})", RED)
 
         mcp_port = int(self.state.get("mcp_port", DEFAULT_MCP_PORT))
         if d_status["running"]:
@@ -321,11 +319,6 @@ class _SettingsMixin:
         else:
             mcp_on = self.mcp_server.running
             shown_mcp_port = self.mcp_server.port if mcp_on else mcp_port
-        mcp_txt = (
-            _C.wrap(f"ON :{shown_mcp_port}", BRIGHT_GREEN, BOLD)
-            if mcp_on
-            else _C.wrap(f"OFF (:{shown_mcp_port})", RED)
-        )
 
         rf_mode, rf_sec = self._ui_refresh_config()
         rf_txt = "WS" if rf_mode == "ws" else ("Manual" if rf_mode == "manual" else f"{rf_sec:g}s")
@@ -333,11 +326,9 @@ class _SettingsMixin:
         if cur_limit <= 0:
             cur_limit = 1000
         lim_txt = str(cur_limit)
-        use_archive = bool(self.state.get("use_archive_downloads", True))
-        compress_hist = bool(self.state.get("compress_history", True))
         macro_sync = bool(self.state.get("macro_sync", True))
         stats = get_cache_stats(self.cache_dir, market=params["market"], watchlist_symbols=params["symbols"])
-        cache_txt = format_bytes(stats.get("market_bytes", 0))
+        cache_txt = format_bytes(stats.get("total_bytes", 0))
 
         return [
             ("connection", f"{self._status_dot(ws_on)} Connection {DIM}›{RESET}", "WebSocket stream, auto-start, HTTP proxy"),
@@ -534,20 +525,9 @@ class _SettingsMixin:
         else:
             rf_val = _C.wrap(f"Timer ({rf_sec:g}s)", BRIGHT_CYAN, BOLD)
 
-        has_btc = "BTCUSDT" in params["symbols"]
-        if has_btc:
-            ratio_val = _C.wrap("ON", BRIGHT_GREEN, BOLD) if params["cache_ratio"] else _C.wrap("OFF", RED)
-            ratio_label = f"Cache BTC Pair: {ratio_val}"
-            ratio_hint = "Press Enter to toggle"
-        else:
-            ratio_label = f"Cache BTC Pair: {_C.wrap('OFF', DIM)}"
-            ratio_hint = "Requires BTCUSDT in watchlist"
-
         with self._state_lock:
             show_status = bool(self.state.get("show_home_status", True))
-        status_val = _C.wrap("ON", BRIGHT_GREEN, BOLD) if show_status else _C.wrap("OFF", RED)
 
-        mkt = params["market"]
         mkt_val = _C.wrap(mkt, BRIGHT_GREEN if mkt == "futures" else BRIGHT_CYAN, BOLD)
         tf_val = _C.wrap(",".join(params["intervals"]), YELLOW)
 
@@ -609,86 +589,6 @@ class _SettingsMixin:
                 self.state["history_depth"] = str(new_limit)
                 self._save()
         return None
-
-    def _submenu_cache_storage(self) -> Optional[str]:
-        while True:
-            params = self._sync_params()
-            market = params["market"]
-            symbols = params["symbols"]
-            intervals = params["intervals"]
-            stats = get_cache_stats(self.cache_dir, market=market, watchlist_symbols=symbols)
-            orphans = stats["orphaned_symbols"]
-            orphan_hint = (
-                f"Remove {len(orphans)} removed coin(s): {', '.join(orphans[:5])}"
-                + ("..." if len(orphans) > 5 else "")
-                if orphans
-                else "No orphaned coins in current market"
-            )
-            info_lines = [
-                f"  {BRIGHT_CYAN}{BOLD}┌─ Cache Storage ({self.cache_dir}) {'─' * 36}{RESET}",
-                f"    {DIM}Total  :{RESET} {WHITE}{stats['total_files']} files{RESET}  {DIM}•{RESET}  {BRIGHT_CYAN}{format_bytes(stats['total_bytes'])}{RESET}",
-                f"    {DIM}{market.capitalize():<7}:{RESET} {WHITE}{stats['market_files']} files{RESET}  {DIM}•{RESET}  {BRIGHT_CYAN}{format_bytes(stats['market_bytes'])}{RESET}",
-                f"    {DIM}Split  :{RESET} {DIM}Live{RESET} {WHITE}{format_bytes(stats.get('live_bytes', 0))}{RESET}  {DIM}•{RESET}  {DIM}Historical{RESET} {BRIGHT_CYAN}{format_bytes(stats.get('archive_bytes', 0))}{RESET} {DIM}({stats.get('chunk_files', 0)} chunks){RESET}",
-                f"    {DIM}Orphans:{RESET} {YELLOW if orphans else DIM}{len(orphans)} symbol(s) ({format_bytes(stats['orphaned_bytes'])}){RESET}",
-                f"  {DIM}└{'─' * 68}{RESET}",
-            ]
-            choice = self._select_menu(
-                "Home  ›  Settings  ›  Cache Storage",
-                [
-                    ("clean_orphans", f"Clean Orphaned Cache ({len(orphans)})", orphan_hint),
-                    ("repair_gaps", "Check & Repair Live Gaps", "Scan live cached candles for missing intervals and heal via REST"),
-                    ("back", "Back", ""),
-                ],
-                allow_back=True,
-                info_builder=lambda: info_lines,
-            )
-            if choice == "__EXIT__":
-                return "__EXIT__"
-            if choice is None or choice == "back":
-                return None
-            if choice == "clean_orphans":
-                _clear_screen()
-                self._render_monitor_header("Home  ›  Settings  ›  Clean Orphaned Cache")
-                if not orphans:
-                    print(f"\n  {GREEN}No orphaned cache directories found for {market}.{RESET}")
-                    _pause()
-                    continue
-                print(f"\n  {YELLOW}Orphaned symbols in {market}:{RESET} {', '.join(orphans)}")
-                print(f"  {DIM}Files: {stats['orphaned_files']}  •  Size: {format_bytes(stats['orphaned_bytes'])}{RESET}")
-                try:
-                    confirm = input(f"\n  {BRIGHT_CYAN}Delete these cached files? (y/N):{RESET} ").strip().lower()
-                except (KeyboardInterrupt, EOFError):
-                    confirm = "n"
-                if confirm in ("y", "yes"):
-                    res = cleanup_orphaned_cache(self.cache_dir, market=market, keep_symbols=symbols)
-                    print(
-                        f"\n  {GREEN}Cleaned {res['removed_symbols']} symbol(s), "
-                        f"{res['removed_files']} file(s), freed {format_bytes(res['freed_bytes'])}.{RESET}"
-                    )
-                    _pause()
-            elif choice == "repair_gaps":
-                _clear_screen()
-                self._render_monitor_header("Home  ›  Settings  ›  Check & Repair Gaps")
-                if not symbols:
-                    print(f"\n  {YELLOW}Watchlist is empty.{RESET}")
-                    _pause()
-                    continue
-                print(f"\n  {DIM}Scanning {len(symbols)} symbol(s) across {len(intervals)} timeframe(s)...{RESET}")
-                res = repair_watchlist_gaps(
-                    symbols=symbols,
-                    intervals=intervals,
-                    market=market,
-                    cache_dir=self.cache_dir,
-                    cache_limit=params["cache_limit"],
-                    timeout=self.timeout,
-                    proxy=self.proxy,
-                )
-                print(f"  {DIM}Scanned files  :{RESET} {res['scanned_files']}")
-                print(f"  {DIM}Time gaps      :{RESET} {res['gaps_found']}")
-                print(f"  {DIM}Price anomalies:{RESET} {res.get('anomalies_found', 0)}")
-                print(f"  {DIM}Files repaired :{RESET} {res['repaired_files']}")
-                print(f"  {DIM}Candles healed :{RESET} {BRIGHT_GREEN}{res['healed_candles']}{RESET}")
-                _pause()
 
     def _ensure_daemon_running(self) -> bool:
         """Start the single background daemon if it is not already running."""
@@ -903,104 +803,6 @@ class _SettingsMixin:
                     self._save()
                 return None
 
-    def _submenu_storage_live(self) -> Optional[str]:
-        last = 0
-        while True:
-            params = self._sync_params()
-            market = params["market"]
-            symbols = params["symbols"]
-            intervals = params["intervals"]
-            stats = get_cache_stats(self.cache_dir, market=market, watchlist_symbols=symbols)
-            orphans = stats["orphaned_symbols"]
-            orphan_hint = (
-                f"Remove {len(orphans)} removed coin(s): {', '.join(orphans[:5])}"
-                + ("..." if len(orphans) > 5 else "")
-                if orphans
-                else "No orphaned coins in current market"
-            )
-
-            def _build_live_items() -> List[Tuple[str, str, str]]:
-                with self._state_lock:
-                    cur_limit = int(self.state.get("cache_limit", self.cache_limit))
-                    if cur_limit <= 0:
-                        cur_limit = 1000
-                limit_val = _C.wrap(str(cur_limit), BRIGHT_CYAN, BOLD)
-                return [
-                    ("cache_limit", f"RAM Candle Limit: {limit_val}", "Max live candles kept in RAM per timeframe (1 - 10,000)"),
-                    ("clean_orphans", f"Clean Orphaned Cache ({len(orphans)})", orphan_hint),
-                    ("repair_gaps", "Check & Repair Active Gaps", "Scan active period chunk for missing intervals and heal via REST"),
-                    ("back", "Back", "Return to Settings"),
-                ]
-
-            info_lines = [
-                f"  {BRIGHT_CYAN}{BOLD}┌─ Live & RAM {'─' * 53}{RESET}",
-                f"    {DIM}Active Size:{RESET} {WHITE}{format_bytes(stats.get('active_bytes', stats.get('live_bytes', 0)))}{RESET}  {DIM}•{RESET}  "
-                f"{DIM}Orphans:{RESET} {YELLOW if orphans else DIM}{len(orphans)} symbol(s) ({format_bytes(stats['orphaned_bytes'])}){RESET}",
-                f"  {DIM}└{'─' * 68}{RESET}",
-            ]
-            items = _build_live_items()
-            choice = self._select_menu(
-                "Home  ›  Settings  ›  General  ›  Live & RAM",
-                _build_live_items,
-                allow_back=True,
-                initial_index=last,
-                info_builder=lambda: info_lines,
-                use_ui_refresh=True,
-            )
-            if choice == "__EXIT__":
-                return "__EXIT__"
-            if choice is None or choice == "back":
-                return None
-            last = next((i for i, it in enumerate(items) if it[0] == choice), 0)
-
-            if choice == "cache_limit":
-                res = self._submenu_cache_limit()
-                if res == "__EXIT__":
-                    return "__EXIT__"
-            elif choice == "clean_orphans":
-                _clear_screen()
-                self._render_monitor_header("Home  ›  Settings  ›  Storage  ›  Live Data  ›  Clean Orphans")
-                if not orphans:
-                    print(f"\n  {GREEN}No orphaned cache directories found for {market}.{RESET}")
-                    _pause()
-                    continue
-                print(f"\n  {YELLOW}Orphaned symbols in {market}:{RESET} {', '.join(orphans)}")
-                print(f"  {DIM}Files: {stats['orphaned_files']}  •  Size: {format_bytes(stats['orphaned_bytes'])}{RESET}")
-                try:
-                    confirm = input(f"\n  {BRIGHT_CYAN}Delete these cached files? (y/N):{RESET} ").strip().lower()
-                except (KeyboardInterrupt, EOFError):
-                    confirm = "n"
-                if confirm in ("y", "yes"):
-                    res = cleanup_orphaned_cache(self.cache_dir, market=market, keep_symbols=symbols)
-                    print(
-                        f"\n  {GREEN}Cleaned {res['removed_symbols']} symbol(s), "
-                        f"{res['removed_files']} file(s), freed {format_bytes(res['freed_bytes'])}.{RESET}"
-                    )
-                    _pause()
-            elif choice == "repair_gaps":
-                _clear_screen()
-                self._render_monitor_header("Home  ›  Settings  ›  Storage  ›  Live Data  ›  Repair Gaps")
-                if not symbols:
-                    print(f"\n  {YELLOW}Watchlist is empty.{RESET}")
-                    _pause()
-                    continue
-                print(f"\n  {DIM}Scanning {len(symbols)} symbol(s) across {len(intervals)} timeframe(s)...{RESET}")
-                res = repair_watchlist_gaps(
-                    symbols=symbols,
-                    intervals=intervals,
-                    market=market,
-                    cache_dir=self.cache_dir,
-                    cache_limit=params["cache_limit"],
-                    timeout=self.timeout,
-                    proxy=self.proxy,
-                )
-                print(f"  {DIM}Scanned files  :{RESET} {res['scanned_files']}")
-                print(f"  {DIM}Time gaps      :{RESET} {res['gaps_found']}")
-                print(f"  {DIM}Price anomalies:{RESET} {res.get('anomalies_found', 0)}")
-                print(f"  {DIM}Files repaired :{RESET} {res['repaired_files']}")
-                print(f"  {DIM}Candles healed :{RESET} {BRIGHT_GREEN}{res['healed_candles']}{RESET}")
-                _pause()
-
     def _submenu_storage_historical(self) -> Optional[str]:
         last = 0
         while True:
@@ -1017,6 +819,15 @@ class _SettingsMixin:
                 else "No orphaned coins in current market"
             )
 
+            macro_stats = get_cache_stats(self.cache_dir, market="macro", watchlist_symbols=params.get("macro_symbols") or ())
+            inv_all = list(get_historical_inventory(self.cache_dir, market=market))
+            seen_syms = {e["symbol"] for e in inv_all}
+            if market != "macro":
+                for m_entry in get_historical_inventory(self.cache_dir, market="macro"):
+                    if m_entry["symbol"] not in seen_syms:
+                        inv_all.append(m_entry)
+            inv_count = len(inv_all)
+
             def _build_hist_items() -> List[Tuple[str, str, str]]:
                 with self._state_lock:
                     cur_limit = int(self.state.get("cache_limit", self.cache_limit))
@@ -1025,17 +836,14 @@ class _SettingsMixin:
                     use_archive = bool(self.state.get("use_archive_downloads", True))
                     compress_hist = bool(self.state.get("compress_history", True))
                 limit_val = _C.wrap(str(cur_limit), BRIGHT_CYAN, BOLD)
-                archive_val = _C.wrap("ON", BRIGHT_GREEN, BOLD) if use_archive else _C.wrap("OFF", YELLOW)
-                compress_val = _C.wrap("ON (.gz)", BRIGHT_GREEN, BOLD) if compress_hist else _C.wrap("OFF (.json)", YELLOW)
                 if "BTCUSDT" in symbols:
                     ratio_label = f"{self._status_dot(bool(params['cache_ratio']))} Cache BTC Pair (RAM)"
                     ratio_hint = "Cache COIN/BTC ratio candles in RAM (auto-updated on WS ticks)"
                 else:
                     ratio_label = f"{self._status_dot(False)} Cache BTC Pair (RAM)"
                     ratio_hint = "Requires BTCUSDT in watchlist"
-                inv = get_historical_inventory(self.cache_dir, market=market)
                 return [
-                    ("inventory", f"History Inventory ({len(inv)} coins) {DIM}›{RESET}", "View cached coins, timeframes, chunks, and disk sizes"),
+                    ("inventory", f"History Inventory ({inv_count} symbols) {DIM}›{RESET}", "View cached Binance & CRYPTOCAP symbols, chunks, and disk sizes"),
                     ("use_archive", f"{self._status_dot(use_archive)} Archive Fast-Path", "Use data.binance.vision monthly ZIPs (0 API weight) with REST fallback"),
                     ("compress_history", f"{self._status_dot(compress_hist)} Compress History (.gz)", "Gzip-compress closed historical chunks (~80% smaller on disk)"),
                     ("backfill_all", f"Backfill All Watchlist {DIM}›{RESET}", f"Fetch deep historical candles for all {len(symbols)} coin(s)"),
@@ -1047,10 +855,13 @@ class _SettingsMixin:
                     ("back", "Back", "Return to Settings"),
                 ]
 
+            total_active = stats.get("active_bytes", 0) + macro_stats.get("active_bytes", 0)
+            total_archive = stats.get("archive_bytes", 0) + macro_stats.get("archive_bytes", 0)
+            total_chunks = stats.get("chunk_files", 0) + macro_stats.get("chunk_files", 0)
             info_lines = [
-                f"  {DIM}│{RESET} {DIM}Disk:{RESET} {BRIGHT_CYAN}Total {format_bytes(stats.get('market_bytes', 0))}{RESET}  {DIM}•{RESET}  "
-                f"{WHITE}Active {format_bytes(stats.get('active_bytes', 0))}{RESET}  {DIM}•{RESET}  "
-                f"{DIM}Archived{RESET} {BRIGHT_CYAN}{format_bytes(stats.get('archive_bytes', 0))}{RESET} {DIM}({stats.get('chunk_files', 0)} .gz){RESET}",
+                f"  {DIM}│{RESET} {DIM}Disk:{RESET} {BRIGHT_CYAN}Total {format_bytes(stats.get('total_bytes', 0))}{RESET}  {DIM}•{RESET}  "
+                f"{WHITE}Active {format_bytes(total_active)}{RESET}  {DIM}•{RESET}  "
+                f"{DIM}Archived{RESET} {BRIGHT_CYAN}{format_bytes(total_archive)}{RESET} {DIM}({total_chunks} .gz){RESET}",
             ]
             items = _build_hist_items()
             choice = self._select_menu(
@@ -1226,7 +1037,14 @@ class _SettingsMixin:
         follow_focus = False
         crumb = "Home  ›  Settings  ›  Cache & History  ›  History Inventory"
         while True:
-            inv = get_historical_inventory(self.cache_dir, market=market)
+            inv = list(get_historical_inventory(self.cache_dir, market=market))
+            if market != "macro":
+                seen_syms = {e["symbol"] for e in inv}
+                for m_entry in get_historical_inventory(self.cache_dir, market="macro"):
+                    if m_entry["symbol"] not in seen_syms:
+                        m_copy = dict(m_entry)
+                        m_copy["market"] = "macro"
+                        inv.append(m_copy)
             if not inv:
                 _clear_screen()
                 self._render_monitor_header(crumb)
@@ -1379,61 +1197,6 @@ class _SettingsMixin:
             f"{g4}{WHITE}{selected['chunks_count']:>8}{RESET}{g5}{WHITE}{BOLD}{format_bytes(selected['archive_bytes']):>10}{RESET}"
         )
         return lines
-
-    def _submenu_settings_storage(self) -> Optional[str]:
-        last = 0
-        while True:
-            params = self._sync_params()
-            market = params["market"]
-            symbols = params["symbols"]
-            stats = get_cache_stats(self.cache_dir, market=market, watchlist_symbols=symbols)
-            orphans = stats["orphaned_symbols"]
-
-            def _build_storage_root() -> List[Tuple[str, str, str]]:
-                with self._state_lock:
-                    cur_limit = int(self.state.get("cache_limit", self.cache_limit))
-                    if cur_limit <= 0:
-                        cur_limit = 1000
-                    use_archive = bool(self.state.get("use_archive_downloads", True))
-                    compress_hist = bool(self.state.get("compress_history", True))
-                live_sz = format_bytes(stats.get("active_bytes", stats.get("live_bytes", 0)))
-                hist_sz = format_bytes(stats.get("archive_bytes", 0))
-                return [
-                    ("live_data", f"Live & RAM      ({live_sz})", f"RAM limit ({cur_limit}) • Clean orphans ({len(orphans)}), repair active gaps"),
-                    ("historical_data", f"Historical Data ({hist_sz})", f"Archive ({'ON' if use_archive else 'OFF'}) • Compress ({'ON' if compress_hist else 'OFF'}) • Backfill & prune"),
-                    ("back", "Back", "Return to Settings"),
-                ]
-
-            info_lines = [
-                f"  {BRIGHT_CYAN}{BOLD}┌─ Storage ({self.cache_dir}) {'─' * 40}{RESET}",
-                f"    {DIM}Total  :{RESET} {WHITE}{stats['total_files']} files{RESET}  {DIM}•{RESET}  {BRIGHT_CYAN}{format_bytes(stats['total_bytes'])}{RESET}",
-                f"    {DIM}{market.capitalize():<7}:{RESET} {WHITE}{stats['market_files']} files{RESET}  {DIM}•{RESET}  {BRIGHT_CYAN}{format_bytes(stats['market_bytes'])}{RESET}",
-                f"    {DIM}Split  :{RESET} {DIM}Active{RESET} {WHITE}{format_bytes(stats.get('active_bytes', stats.get('live_bytes', 0)))}{RESET}  {DIM}•{RESET}  {DIM}Archived{RESET} {BRIGHT_CYAN}{format_bytes(stats.get('archive_bytes', 0))}{RESET} {DIM}({stats.get('chunk_files', 0)} chunks){RESET}",
-                f"    {DIM}Orphans:{RESET} {YELLOW if orphans else DIM}{len(orphans)} symbol(s) ({format_bytes(stats['orphaned_bytes'])}){RESET}",
-                f"  {DIM}└{'─' * 68}{RESET}",
-            ]
-            items = _build_storage_root()
-            choice = self._select_menu(
-                "Home  ›  Settings  ›  Storage",
-                _build_storage_root,
-                allow_back=True,
-                initial_index=last,
-                info_builder=lambda: info_lines,
-                use_ui_refresh=True,
-            )
-            if choice == "__EXIT__":
-                return "__EXIT__"
-            if choice is None or choice == "back":
-                return None
-            last = next((i for i, it in enumerate(items) if it[0] == choice), 0)
-
-            res: Optional[str] = None
-            if choice == "live_data":
-                res = self._submenu_storage_live()
-            elif choice == "historical_data":
-                res = self._submenu_storage_historical()
-            if res == "__EXIT__":
-                return "__EXIT__"
 
     def _submenu_settings(self) -> Optional[str]:
         last = 0

@@ -11,8 +11,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.config import ms_to_local, normalize_interval
 from .terminal import (
-    APP_DESCRIPTION_LINES,
-    APP_GITHUB_URL,
     APP_HEADER_TITLE,
     BG_SELECT,
     BOLD,
@@ -85,14 +83,6 @@ class _WidgetsMixin:
             return (0, total)
         start = max(0, min(selected - max_rows // 2, total - max_rows))
         return (start, start + max_rows)
-
-    def _begin_live_frame(self, last_size: Optional[Tuple[int, int]]) -> Tuple[int, int]:
-        cur_wh = self._term_size()
-        if last_size is not None and cur_wh != last_size:
-            _clear_screen()
-        sys.stdout.write("\x1b[?7l\x1b[H")
-        sys.stdout.flush()
-        return cur_wh
 
     @staticmethod
     def _apply_scroll_key(key: str, scroll_y: int, term_rows: int) -> Optional[int]:

@@ -9,11 +9,12 @@ from typing import Any, Dict, List, Optional
 
 from core.cache import _save_interactive_state
 from core.cache.state import _state_write_lock
-from core.config import DEFAULT_CACHE_DIR, normalize_symbol
+from core.config import DEFAULT_CACHE_DIR, is_macro_symbol, normalize_symbol
+from core.exchanges import BINANCE_MARKETS
 from network import rest as _rest
 from ._common import VALID_MARKETS, load_state
 
-_VALID_SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,20}$")
+_VALID_SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.]{1,19}$")
 
 TOOL_SPEC: Dict[str, Any] = {
     "name": "ohlcv_manage_watchlist",
@@ -42,7 +43,7 @@ TOOL_SPEC: Dict[str, Any] = {
             },
             "market": {
                 "type": "string",
-                "enum": ["futures", "spot", "all"],
+                "enum": [*VALID_MARKETS, "all"],
                 "description": (
                     "Which market cache to delete when delete_cache=true (defaults to 'all'), "
                     "or which market to validate against when action='add' and validate=true."
@@ -91,7 +92,7 @@ def run(
     validate = bool(args.get("validate", False))
     market_scope = str(args.get("market") or "all").strip().lower()
     if market_scope not in (*VALID_MARKETS, "all"):
-        raise ValueError("'market' must be 'futures', 'spot', or 'all'.")
+        raise ValueError(f"'market' must be one of: {', '.join((*VALID_MARKETS, 'all'))}.")
 
     normalized_symbols: List[str] = []
     for raw in raw_symbols:
@@ -108,11 +109,11 @@ def run(
     valid_add_symbols: List[str] = normalized_symbols
     if action == "add" and validate:
         snapshot = load_state(cache_dir)
-        existing_set = set(snapshot.get("symbols", []))
-        check_market = market_scope if market_scope in VALID_MARKETS else str(snapshot.get("market", "futures"))
+        existing_set = set(snapshot.get("symbols", [])) | set(snapshot.get("macro_symbols", []))
+        check_market = market_scope if market_scope in BINANCE_MARKETS else str(snapshot.get("market", "futures"))
         valid_add_symbols = []
         for sym in normalized_symbols:
-            if sym in existing_set:
+            if sym in existing_set or is_macro_symbol(sym):
                 valid_add_symbols.append(sym)
                 continue
             try:
@@ -135,27 +136,33 @@ def run(
     with _state_write_lock(cache_dir):
         state = load_state(cache_dir)
         current: List[str] = list(state.get("symbols", []))
+        macro_current: List[str] = list(state.get("macro_symbols", []))
 
         if action == "add":
             for sym in valid_add_symbols:
-                if sym not in current:
-                    current.append(sym)
+                target_list = macro_current if is_macro_symbol(sym) else current
+                if sym not in target_list:
+                    target_list.append(sym)
                     changed.append(sym)
         else:
             for sym in normalized_symbols:
-                if sym in current:
-                    current.remove(sym)
+                target_list = macro_current if is_macro_symbol(sym) else current
+                if sym in target_list:
+                    target_list.remove(sym)
                     changed.append(sym)
                 if delete_cache:
-                    deleted_cache_paths.extend(_delete_symbol_cache(cache_dir, sym, market_scope))
+                    del_scope = "macro" if is_macro_symbol(sym) and market_scope == "all" else market_scope
+                    deleted_cache_paths.extend(_delete_symbol_cache(cache_dir, sym, del_scope))
 
         state["symbols"] = current
+        state["macro_symbols"] = macro_current
         _save_interactive_state(cache_dir, state)
 
     result: Dict[str, Any] = {
         "action": action,
         "changed": changed,
         "watchlist": current,
+        "macro_symbols": macro_current,
         "count": len(current),
     }
     if delete_cache:

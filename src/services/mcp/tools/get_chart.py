@@ -8,9 +8,23 @@ from bisect import bisect_right
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, normalize_interval, normalize_symbol, parse_time_to_ms
+from core.exchanges import supports_ratio
 from services.chart import SUB_PANE_HEIGHT, render_grid_png
 from services.indicators import compute_custom_indicators, parse_indicator_spec
-from ._common import CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_intervals, resolve_closed_only, resolve_market
+from ._common import (
+    CLOSED_ONLY_PROPERTY,
+    END_TIME_PROPERTY,
+    EXCHANGE_PROPERTY,
+    MARKET_PROPERTY,
+    START_TIME_PROPERTY,
+    candle_quality,
+    candle_window,
+    load_state,
+    parse_time_range,
+    read_analysis_intervals,
+    resolve_closed_only,
+    resolve_exchange_market,
+)
 
 DEFAULT_LIMIT = 100
 DEFAULT_WIDTH = 1280
@@ -33,6 +47,8 @@ TOOL_SPEC: Dict[str, Any] = {
         "type": "object",
         "properties": {
             "closed_only": CLOSED_ONLY_PROPERTY,
+            "start_time": START_TIME_PROPERTY,
+            "end_time": END_TIME_PROPERTY,
             "symbol": {
                 "type": "string",
                 "description": "Trading pair or base asset (e.g. BTCUSDT, ETH, SOL).",
@@ -49,11 +65,8 @@ TOOL_SPEC: Dict[str, Any] = {
                     "(e.g. ['4h', '1h', '15m'] or ['4h', '1h', '15m', '5m']). Overrides 'interval'."
                 ),
             },
-            "market": {
-                "type": "string",
-                "enum": ["futures", "spot"],
-                "description": "Binance market type. Defaults to saved state market.",
-            },
+            "exchange": EXCHANGE_PROPERTY,
+            "market": MARKET_PROPERTY,
             "limit": {
                 "type": "integer",
                 "description": "Number of recent candles to plot (10-300). Default 100.",
@@ -410,10 +423,11 @@ def _prepare_chart_panel(
     show_volume: bool,
     drawings: Optional[Dict[str, Optional[List[Dict[str, Any]]]]] = None,
     right_offset: Optional[int] = None,
+    from_start: bool = False,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], int]:
     """Build renderer kwargs and summary metadata for a single chart panel."""
     all_candles = data["candles"]
-    plot_candles = all_candles[-limit:]
+    plot_candles = all_candles[:limit] if from_start else all_candles[-limit:]
     plot_n = len(plot_candles)
     plot_quality = candle_quality(data, plot_candles, interval)
     timestamps = [int(candle["timestamp"]) for candle in plot_candles]
@@ -534,9 +548,15 @@ def run(
     if not raw_symbol:
         raise ValueError("'symbol' is required.")
 
+    start_ms, end_ms = parse_time_range(args)
+    start_arg = str(start_ms) if start_ms is not None else None
+    end_arg = str(end_ms) if end_ms is not None else None
+    from_start = start_ms is not None
+
     state = load_state(cache_dir)
-    market = resolve_market(args, state)
+    exchange, market = resolve_exchange_market(args, state, symbol=raw_symbol)
     norm_sym = normalize_symbol(raw_symbol)
+    ratio_supported = supports_ratio(market)
     default_iv = state["intervals"][0] if state.get("intervals") else "1h"
 
     raw_intervals = args.get("intervals")
@@ -583,16 +603,24 @@ def run(
         intervals=target_ivs,
         market=market,
         cache_dir=cache_dir,
-        btcpair=btcpair,
+        btcpair=btcpair and ratio_supported,
         usdtpair=usdtpair,
         limits={iv: None if closed_only else read_limits[iv] for iv in target_ivs},
         timeout=timeout,
         proxy=proxy,
+        start_time=start_arg,
+        end_time=end_arg,
     )
     for iv in target_ivs:
         read_limit = read_limits[iv]
         series = fetched_by_iv[iv]
         for pair in pairs:
+            if pair == "btc" and not ratio_supported:
+                unavailable.append({
+                    "interval": iv, "pair": pair, "status": "not_applicable",
+                    "reason": f"A BTC ratio chart is not applicable to {exchange} ({market}).",
+                })
+                continue
             if pair == "btc" and norm_sym == "BTCUSDT":
                 unavailable.append({
                     "interval": iv, "pair": pair, "status": "not_applicable",
@@ -608,7 +636,7 @@ def run(
                 })
                 continue
             if closed_only:
-                candles = candle_window(data, read_limit, closed_only=True)
+                candles = candle_window(data, read_limit, closed_only=True, from_start=from_start)
                 if not candles:
                     unavailable.append({
                         "interval": iv, "pair": pair, "status": "no_closed_candles",
@@ -620,6 +648,7 @@ def run(
 
     metadata: Dict[str, Any] = {
         "symbol": norm_sym,
+        "exchange": exchange,
         "market": market,
         "usdtpair": usdtpair,
         "btcpair": btcpair,
@@ -644,14 +673,15 @@ def run(
             panel_width = width
             if not both_pairs and len(available) == 3 and index == 2:
                 panel_width = min(1920, 2 * width + SIDE_BY_SIDE_DIVIDER)
+            plot_slice = data["candles"][:limit] if from_start else data["candles"][-limit:]
             drawings = _parse_drawings(
                 _filter_drawings_for_panel(raw_drawings, interval=iv, pair=pair, both_pairs=both_pairs),
-                data["candles"][-limit:],
+                plot_slice,
             )
             panel, details, panel_height = _prepare_chart_panel(
                 data, display_symbol=display_symbol, interval=iv, market=market, limit=limit,
                 width=panel_width, height=height, parsed_spec=specs_by_iv.get(iv), show_volume=show_volume,
-                drawings=drawings, right_offset=right_offset,
+                drawings=drawings, right_offset=right_offset, from_start=from_start,
             )
             panel_metadata[f"coin_{pair}"] = details
             panels.append(panel)

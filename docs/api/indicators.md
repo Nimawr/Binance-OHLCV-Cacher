@@ -10,7 +10,10 @@ Compute technical indicators (`EMA`, `SMA`, `MACD`, `RSI`, `ATR`) from local cac
 | :--- | :--- | :--- | :--- | :--- |
 | `symbol` | `string` | Yes | — | Trading pair or base asset (e.g. `BTCUSDT` or `BTC`) |
 | `interval` | `string` | No | First saved interval or `"1h"` | Candlestick timeframe |
-| `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `exchange` | `string` | No | Auto-detected | `"binance"` or `"cryptocap"` (auto-detected from symbol when omitted) |
+| `market` | `string` | No | Saved market / Auto | `"futures"`, `"spot"`, or `"macro"` |
+| `start_time` | `string` or `integer` | No | Unbounded | Inclusive earliest candle opening time (ISO-8601 date/datetime or Unix s/ms) |
+| `end_time` | `string` or `integer` | No | Unbounded | Inclusive latest candle opening time (ISO-8601 date/datetime or Unix s/ms) |
 | `closed_only` | `boolean` (`0`/`1`) | No | `0` | If `1`/`true`, compute indicators and returned history using only closed candles |
 | `btcpair` | `boolean` (`0`/`1`) | No | `0` | If `1`/`true`, compute for both `coin_usdt` and `coin_btc` |
 | `history` | `integer` | No | `1` | Trailing values count (`1–200`). `>1` returns lists aligned with `timestamps` |

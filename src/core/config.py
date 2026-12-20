@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 
 # Official public endpoints (data-api.binance.vision avoids geo-blocking for Spot market data)
 SPOT_ENDPOINTS = [
@@ -44,7 +44,7 @@ DEFAULT_SYNC_INTERVALS = ("4h", "1h", "15m", "5m", "1m")
 DEFAULT_CACHE_DIR = "data"
 DEFAULT_CACHE_LIMIT = 300
 
-COMMON_QUOTES = ("USDT", "USDC", "FDUSD", "BUSD", "BTC", "ETH", "BNB", "EUR", "TRY")
+COMMON_QUOTES = ("USDT", "USDC", "FDUSD", "BUSD", "USD", "BTC", "ETH", "BNB", "EUR", "TRY")
 MACRO_SYMBOLS = frozenset({"BTC.D", "USDT.D", "ETH.D", "TOTAL", "TOTAL2", "TOTAL3", "OTHERS", "OTHERS.D"})
 
 
@@ -67,13 +67,34 @@ def _round_sig(value: float, sig: int = 8) -> float:
     return float(f"{value:.{sig}g}")
 
 
-def normalize_symbol(raw_symbol: str) -> str:
-    """Normalize inputs like 'btc/usdt', 'SOL-USDT', or 'SOL' to Binance format ('SOLUSDT'), preserving macro indices."""
-    symbol = raw_symbol.strip().upper().replace("/", "").replace("-", "").replace("_", "")
-    if symbol.startswith("CRYPTOCAP:"):
-        symbol = symbol[len("CRYPTOCAP:"):]
-    if not symbol:
+def split_exchange_symbol(raw_symbol: str) -> Tuple[Optional[str], str]:
+    """Split an optional 'EXCHANGE:SYMBOL' prefix into `(exchange_lower_or_none, raw_sym)`.
+
+    Examples:
+        'CRYPTOCAP:TOTALES' -> ('cryptocap', 'TOTALES')
+        'BINANCE:SOLUSDT'   -> ('binance', 'SOLUSDT')
+        'SOL'               -> (None, 'SOL')
+    """
+    text = raw_symbol.strip().upper().replace("/", "").replace("-", "").replace("_", "")
+    if ":" in text:
+        prefix, rest = text.split(":", 1)
+        ex = prefix.strip().lower()
+        sym = rest.strip()
+        if not sym:
+            raise ValueError("Symbol cannot be empty.")
+        return ex, sym
+    if not text:
         raise ValueError("Symbol cannot be empty.")
+    return None, text
+
+
+def normalize_symbol(raw_symbol: str) -> str:
+    """Normalize inputs like 'btc/usdt', 'SOL-USDT', 'SOL', or 'CRYPTOCAP:TOTALES'."""
+    explicit_ex, symbol = split_exchange_symbol(raw_symbol)
+    if explicit_ex == "cryptocap":
+        return symbol
+    if explicit_ex == "binance":
+        return symbol if _has_known_quote(symbol) else f"{symbol}USDT"
     if is_macro_symbol(symbol):
         return symbol
     if not _has_known_quote(symbol):

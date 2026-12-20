@@ -1,6 +1,6 @@
 ![Binance OHLCV Cacher Banner](assets/banner.png)
 
-# Binance OHLCV Cacher (v0.4.1)
+# Binance OHLCV Cacher (v0.4.2)
 
 A lightweight, **zero-dependency** Python tool for streaming and caching Binance **Spot** and **USD-M Futures** candlestick (OHLCV) data locally as JSON.
 
@@ -14,19 +14,6 @@ Manage your watchlist from an interactive Terminal UI (TUI), keep live data sync
 | :---: | :---: |
 | ![Home](assets/Home.png)<br>**Home** | ![Watchlist](assets/WatchList.png)<br>**Watchlist** |
 | ![History](assets/History.png)<br>**History** | ![MCP Chart](assets/Chart.png)<br>**MCP Chart** |
-
----
-
-## Features
-
-- **Zero-Dependency:** Runs on pure Python 3.8+ standard library—no `pip install` needed.
-- **Spot & USD-M Futures:** Switch between Binance Spot and Futures markets at any time.
-- **Interactive Terminal UI (TUI):** Manage your watchlist, inspect live prices, and view candles with keyboard navigation.
-- **Live WebSocket Streaming & Gap Backfill:** Streams real-time candlesticks and automatically detects and fills missing candle gaps via REST.
-- **Technical Indicators & BTC Pairs:** Built-in technical indicators (with custom periods & history via API/MCP), plus automatic `coin/BTC` ratio pair caching.
-- **Daemon Mode:** Keep WebSocket sync, Local REST API, and the MCP Server running in the background after closing the TUI.
-- **Local REST API:** Serve cached candles, indicators, and watchlist data over HTTP (`127.0.0.1:8080`).
-- **Local MCP Server:** Connect AI assistants (like Antigravity or Cursor) directly to your live cache, watchlist, and native PNG candlestick charts (`127.0.0.1:8081/mcp`).
 
 ---
 

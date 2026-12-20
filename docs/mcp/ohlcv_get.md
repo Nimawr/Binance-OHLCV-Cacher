@@ -10,17 +10,18 @@ Fetch cached OHLCV candlestick data for a Binance symbol across one or more time
 | :--- | :--- | :--- | :--- | :--- |
 | `symbol` | `string` | Yes | — | Trading pair or base asset (e.g. `SOLUSDT` or `SOL`) |
 | `timeframes` | `array` | No | `[{"interval": "1h", "limit": 100}]` | List of `{"interval": string, "limit": int (1–1000)}` objects |
-| `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `exchange` | `string` | No | Auto-detected | `"binance"` or `"cryptocap"` (auto-detected from symbol when omitted) |
+| `market` | `string` | No | Saved market / Auto | `"futures"` or `"spot"` for Binance; `"macro"` for CRYPTOCAP |
 | `start_time` | `string` or `integer` | No | Unbounded | Earliest candle opening time, inclusive |
 | `end_time` | `string` or `integer` | No | Unbounded | Latest candle opening time, inclusive |
 | `closed_only` | `boolean` | No | `false` | Return only closed candles. Each timeframe limit applies after filtering |
-| `btcpair` | `boolean` | No | `false` | If `true`, return both `coin_usdt` and `coin_btc` (`coin/BTCUSDT` ratio) |
+| `btcpair` | `boolean` | No | `false` | If `true`, return both `coin_usdt` and `coin_btc` (`coin/BTCUSDT` ratio; `not_applicable` for `cryptocap`/`macro`) |
 
 ## Time range
 
 Both bounds are optional and accept ISO-8601 dates (`YYYY-MM-DD`), datetimes with optional offsets, or Unix timestamps in seconds or milliseconds. Dates and datetimes without a time zone use UTC. A date-only start begins at `00:00 UTC`, and a date-only end includes the entire UTC day.
 
-The bounds apply to candle opening times in all requested timeframes and pairs. The timeframe `limit` returns the most recent matching candles after time and closed-candle filtering. The server attempts to fill gaps within existing cached history with candles from Binance for the same market, symbol, and timeframe. The response reports any remaining gaps. A range with no matching cached candles returns `empty_range`. An absent series returns `cache_miss`.
+The bounds apply to candle opening times in all requested timeframes and pairs. When `start_time` is provided, `limit` takes the **first** `limit` matching candles starting at or after `start_time` (priority on `start_time + limit`). Otherwise, `limit` returns the most recent matching candles after time and closed-candle filtering. A range with no matching cached candles returns `empty_range`. An absent series returns `cache_miss`.
 
 Each timeframe and pair reports `matched_count` after the date and closed-candle filters, before applying `limit`. `truncated` is `true` when `limit` cuts the number of candles returned.
 
@@ -67,6 +68,7 @@ If a cached series contains no closed candles and `closed_only` is enabled, the 
 ```json
 {
   "symbol": "SOLUSDT",
+  "exchange": "binance",
   "market": "futures",
   "btcpair": true,
   "closed_only": true,

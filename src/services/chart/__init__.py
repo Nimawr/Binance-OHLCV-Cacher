@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from .renderer import SUB_PANE_HEIGHT, render_candlestick_png, render_grid_png, render_side_by_side_png
+from .renderer import SUB_PANE_HEIGHT, render_candlestick_png, render_grid_png
 
-__all__ = ["SUB_PANE_HEIGHT", "render_candlestick_png", "render_grid_png", "render_side_by_side_png"]
+__all__ = ["SUB_PANE_HEIGHT", "render_candlestick_png", "render_grid_png"]

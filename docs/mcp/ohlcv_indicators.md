@@ -10,9 +10,12 @@ Compute technical indicators (`EMA`, `SMA`, `MACD`, `RSI`, `ATR`, `atr_pct`) fro
 | :--- | :--- | :--- | :--- | :--- |
 | `symbol` | `string` | Yes | — | Trading pair or base asset (e.g. `BTCUSDT` or `BTC`) |
 | `interval` | `string` | No | First saved interval or `"1h"` | Candlestick timeframe (`15m`, `1h`, `4h`, `1d`, etc.) |
-| `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `exchange` | `string` | No | Auto-detected | `"binance"` or `"cryptocap"` (auto-detected from symbol when omitted) |
+| `market` | `string` | No | Saved market / Auto | `"futures"` or `"spot"` for Binance; `"macro"` for CRYPTOCAP |
+| `start_time` | `string` or `integer` | No | Unbounded | Earliest candle opening time, inclusive |
+| `end_time` | `string` or `integer` | No | Unbounded | Latest candle opening time, inclusive |
 | `closed_only` | `boolean` | No | `false` | Use only closed candles, including the indicator input window and returned history |
-| `btcpair` | `boolean` | No | `false` | If `true`, compute indicators for both `coin_usdt` and `coin_btc` |
+| `btcpair` | `boolean` | No | `false` | If `true`, compute indicators for both `coin_usdt` and `coin_btc` (`not_applicable` for `cryptocap`/`macro`) |
 | `indicators` | `array \| object` | No | All defaults | List of names (`["ema9", "ema21", "macd"]`) or object (`{"ema": [9, 21], "sma": [50, 200], "macd": {"fast": 12, "slow": 26, "signal": 9}}`) |
 | `history` | `integer` | No | `1` | Trailing values count (`1–200`). `1` returns latest scalars; `>1` returns lists aligned with `timestamps` |
 
@@ -45,6 +48,7 @@ The server attempts [cache gap repair](ohlcv_get.md#time-range) before computing
 {
   "symbol": "BTCUSDT",
   "interval": "1h",
+  "exchange": "binance",
   "market": "futures",
   "btcpair": false,
   "closed_only": true,

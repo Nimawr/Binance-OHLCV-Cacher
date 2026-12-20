@@ -26,13 +26,17 @@ from core.cache import (
     sync_watchlist,
 )
 from core.cache.state import _discover_cached_symbols
-from core.config import MACRO_SYMBOLS, _interval_to_ms, is_macro_symbol, ms_to_local, normalize_symbol
+from core.config import (
+    is_macro_symbol,
+    ms_to_local,
+    normalize_symbol,
+    split_exchange_symbol,
+)
 from core.formatters import _format_watch_line
 from services.daemon import read_daemon_live_status
 from services.daemon.live import read_watchlist_ticks, watchlist_listener
 from services.indicators import compute_indicators
 from .terminal import (
-    BG_SELECT,
     BOLD,
     BRIGHT_CYAN,
     BRIGHT_GREEN,
@@ -97,7 +101,7 @@ class _WatchlistMixin:
         cache_ratio: bool,
     ) -> Tuple[set[str], set[str]]:
         pending = {iv for iv in intervals if f"{market}:{sym}:{iv}" in repair_keys}
-        if sym == "BTCUSDT":
+        if sym == "BTCUSDT" or market == "macro":
             return pending, set()
         ratio_pending = {
             iv
@@ -758,85 +762,6 @@ class _WatchlistMixin:
                 f"{chg:>+7.2f}% {vol:>12.4f} {cls_str:>4}{RESET}"
             )
 
-    def _action_coin_inspect(self, sym: str) -> Optional[str]:
-        params = self._sync_params()
-        market = self._symbol_market(sym, params["market"])
-        mode = "usdt"
-        if sym != "BTCUSDT" and market != "macro":
-            base = sym[:-4] if sym.endswith("USDT") else sym
-            p_choice = self._select_menu(
-                f"Home  ›  Watchlist  ›  {sym}  ›  Inspect Candles",
-                [
-                    ("usdt", sym, f"Inspect {sym} candles"),
-                    ("btc", f"{base}/BTC ({sym}/BTCUSDT)", f"Inspect synthetic {sym}/BTCUSDT ratio candles"),
-                    ("back", "Back", ""),
-                ],
-                allow_back=True,
-            )
-            if p_choice == "__EXIT__":
-                return "__EXIT__"
-            if p_choice is None or p_choice == "back":
-                return None
-            mode = p_choice
-
-        label = sym if mode == "usdt" else f"{sym}/BTCUSDT"
-        iv = self._pick_interval(f"Home  ›  Watchlist  ›  {label}  ›  Inspect")
-        if not iv:
-            return None
-
-        _clear_screen()
-        self._render_monitor_header(f"Home  ›  Watchlist  ›  {label}  ›  {iv}")
-        try:
-            if mode == "btc":
-                res = fetch_ratio_ohlcv(
-                    numerator=sym,
-                    denominator="BTCUSDT",
-                    interval=iv,
-                    limit=20,
-                    market=market,
-                    timeout=self.timeout,
-                    proxy=self.proxy,
-                    cache_dir=self.cache_dir,
-                    cache_limit=self.cache_limit,
-                    from_cache=True,
-                    no_cache=False,
-                )
-            else:
-                res = _get_ohlcv_smart(
-                    symbol=sym,
-                    interval=iv,
-                    limit=20,
-                    market=market,
-                    start_time=None,
-                    end_time=None,
-                    timeout=self.timeout,
-                    proxy=self.proxy,
-                    cache_dir=self.cache_dir,
-                    cache_limit=self.cache_limit,
-                    from_cache=True,
-                    no_cache=False,
-                    max_age_sec=None,
-                )
-            full_cached = None
-            if self.bg.running:
-                full_cached = (
-                    self.bg.get_live_ratio_candles(market, sym, "BTCUSDT", iv, limit=self.cache_limit)
-                    if mode == "btc"
-                    else self.bg.get_live_candles(market, sym, iv, limit=self.cache_limit)
-                )
-            if full_cached is None:
-                full_cached = (
-                    read_cached_ratio_ohlcv(sym, "BTCUSDT", iv, market=market, cache_dir=self.cache_dir)
-                    if mode == "btc"
-                    else read_cached_ohlcv(sym, iv, market=market, cache_dir=self.cache_dir, limit=self.cache_limit)
-                )
-            if mode == "btc" and res is not None:
-                pass
-            self._render_colored_candles(res, full_candles=(full_cached or {}).get("candles"))
-        except Exception as exc:
-            print(f"\n  {RED}[ERROR] {exc}{RESET}")
-        _pause()
-        return None
 
     def _action_coin_backfill(self, sym: str) -> Optional[str]:
         params = self._sync_params()
@@ -1190,7 +1115,6 @@ class _WatchlistMixin:
         cache_repairs: List[str] = []
         cache_repair_errors: Dict[str, str] = {}
         live_ticks: Dict[str, Any] = {}
-        status_lines: List[str] = []
         next_cache_refresh = 0.0
         last_render_at = 0.0
         min_frame_interval = 0.10
@@ -1222,7 +1146,8 @@ class _WatchlistMixin:
                     cache_repairs = ws_status.get("cache_repairs", [])
                     cache_repair_errors = ws_status.get("cache_repair_errors", {})
                     cache_signature = signature
-                    next_cache_refresh = now + 1.0
+                    # Throttle full disk manifest scans when live WS/daemon is streaming.
+                    next_cache_refresh = now + (4.0 if (bg_snap is not None and bg_snap.get("connected")) else 1.5)
                 if listener is not None:
                     live_msgs = read_watchlist_ticks(listener, live_ticks)
                     if live_msgs is not None:
@@ -1319,54 +1244,149 @@ class _WatchlistMixin:
                 elif key in ("ESC", "LEFT", "BACKSPACE", "b", "B", "q", "Q"):
                     break
 
+    def _resolve_add_symbol(
+        self,
+        raw_token: str,
+        params: Dict[str, Any],
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Search/verify a symbol on Binance and/or CRYPTOCAP like TradingView watchlist search.
+
+        Returns `(exchange, normalized_symbol, error_or_none)`.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        from network import rest as _rest
+        from network.tradingview import tv_symbol_exists
+
+        try:
+            explicit_ex, base_sym = split_exchange_symbol(raw_token)
+        except ValueError as exc:
+            return None, None, str(exc)
+
+        timeout = int(params.get("timeout", self.timeout))
+        proxy = params.get("proxy", self.proxy)
+        market = params["market"]
+
+        def _check_binance() -> Optional[str]:
+            try:
+                b_sym = normalize_symbol(f"BINANCE:{base_sym}")
+                res = _rest.fetch_ohlcv(
+                    symbol=b_sym, interval="1h", limit=1, market=market, timeout=timeout, proxy=proxy,
+                )
+                return b_sym if res.get("candles") else None
+            except Exception:
+                return None
+
+        def _check_cryptocap() -> Optional[str]:
+            return base_sym if tv_symbol_exists(base_sym, timeout=timeout, proxy=proxy) else None
+
+        if explicit_ex == "cryptocap":
+            hit = _check_cryptocap()
+            return ("cryptocap", hit, None) if hit else (None, None, f"Not found on CRYPTOCAP: {base_sym}")
+
+        if explicit_ex == "binance":
+            hit = _check_binance()
+            return ("binance", hit, None) if hit else (None, None, f"Not found on BINANCE ({market}): {base_sym}")
+
+        if explicit_ex is not None:
+            return None, None, f"Unsupported exchange prefix '{explicit_ex}:'. Use BINANCE: or CRYPTOCAP:."
+
+        # Bare symbol: search both exchanges concurrently (TradingView-style).
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_b = pool.submit(_check_binance)
+            fut_c = pool.submit(_check_cryptocap)
+            hit_b = fut_b.result()
+            hit_c = fut_c.result()
+
+        if hit_b and hit_c:
+            options = [
+                ("binance", f"BINANCE:{hit_b}", f"Binance {market}"),
+                ("cryptocap", f"CRYPTOCAP:{hit_c}", "TradingView CRYPTOCAP index"),
+                ("skip", "Skip", f"Do not add {raw_token}"),
+            ]
+            choice = self._select_menu(
+                f"Home  ›  Watchlist  ›  Add Coin(s)  ›  {base_sym}",
+                options,
+                allow_back=True,
+                subtitle=f"'{base_sym}' exists on both exchanges — choose one:",
+            )
+            if choice == "binance":
+                return "binance", hit_b, None
+            if choice == "cryptocap":
+                return "cryptocap", hit_c, None
+            return None, None, "Skipped"
+
+        if hit_b:
+            return "binance", hit_b, None
+        if hit_c:
+            return "cryptocap", hit_c, None
+        return None, None, f"Not found on BINANCE ({market}) or CRYPTOCAP: {base_sym}"
+
     def _action_add_coins(self) -> None:
         _clear_screen()
         self._render_monitor_header("Home  ›  Watchlist  ›  Add Coin(s)")
-        print(f"\n  {DIM}Enter one or more symbols separated by space or comma (e.g. SOL, ETH, ETH.D, TOTAL3).{RESET}")
+        print(f"\n  {DIM}Enter one or more symbols separated by space or comma.{RESET}")
+        print(f"  {DIM}Examples: SOL, BTC.D, CRYPTOCAP:TOTALES, BINANCE:ETHUSDT{RESET}")
         print(f"  {DIM}Leave empty to cancel.{RESET}\n")
         try:
-            raw = input(f"  {BRIGHT_CYAN}Symbol(s) to add:{RESET} ").strip()
+            raw = input(f"  {BRIGHT_CYAN}Search / add symbol(s):{RESET} ").strip()
         except (KeyboardInterrupt, EOFError):
             return
         if not raw:
             return
 
-        new_syms: List[str] = []
+        tokens: List[str] = []
+        seen_raw: set[str] = set()
         for part in raw.replace(",", " ").split():
             p = part.strip()
-            if p:
-                new_syms.append(normalize_symbol(p))
+            if p and p.upper() not in seen_raw:
+                seen_raw.add(p.upper())
+                tokens.append(p)
+        if not tokens:
+            return
 
+        params = self._sync_params()
+        print(f"\n  {CYAN}Searching symbol(s)...{RESET}")
         added_binance: List[str] = []
         added_macro: List[str] = []
         already: List[str] = []
-        with self._state_lock:
-            macro_list = self.state.setdefault("macro_symbols", [])
-            for sym in new_syms:
-                if is_macro_symbol(sym):
+        not_found: List[str] = []
+
+        for tok in tokens:
+            ex, sym, err = self._resolve_add_symbol(tok, params)
+            if err or not ex or not sym:
+                if err and err != "Skipped":
+                    not_found.append(err)
+                continue
+            with self._state_lock:
+                if ex == "cryptocap":
+                    macro_list = self.state.setdefault("macro_symbols", [])
                     if sym in macro_list:
-                        already.append(sym)
+                        already.append(f"CRYPTOCAP:{sym}")
                     else:
                         macro_list.append(sym)
                         added_macro.append(sym)
                 else:
                     if sym in self.state["symbols"]:
-                        already.append(sym)
+                        already.append(f"BINANCE:{sym}")
                     else:
                         self.state["symbols"].append(sym)
                         added_binance.append(sym)
-            if added_binance or added_macro:
+
+        if added_binance or added_macro:
+            with self._state_lock:
                 self._save()
 
-        added = added_binance + added_macro
+        for msg in not_found:
+            print(f"  {RED}[NOT FOUND]{RESET} {msg}")
         if already:
-            print(f"\n  {YELLOW}Already in watchlist:{RESET} {', '.join(already)}")
+            print(f"  {YELLOW}Already in watchlist:{RESET} {', '.join(already)}")
+
+        added = [f"BINANCE:{s}" for s in added_binance] + [f"CRYPTOCAP:{s}" for s in added_macro]
         if not added:
             _pause()
             return
 
         print(f"\n  {BRIGHT_GREEN}Added:{RESET} {', '.join(added)}")
-        params = self._sync_params()
         if added_binance:
             print(f"  {CYAN}Syncing ({params['market']})...{RESET}")
             try:
@@ -1376,9 +1396,9 @@ class _WatchlistMixin:
                     market=params["market"],
                     cache_ratio=params["cache_ratio"],
                     cache_dir=self.cache_dir,
-                    cache_limit=self.cache_limit,
-                    timeout=self.timeout,
-                    proxy=self.proxy,
+                    cache_limit=params["cache_limit"],
+                    timeout=int(params.get("timeout", self.timeout)),
+                    proxy=params.get("proxy", self.proxy),
                 )
                 print(f"  {GREEN}{_format_watch_line(summary)}{RESET}")
                 for err in summary["errors"]:
@@ -1395,8 +1415,8 @@ class _WatchlistMixin:
                     params["intervals"],
                     params["cache_limit"],
                     compress=params["compress_history"],
-                    timeout=self.timeout,
-                    proxy=self.proxy,
+                    timeout=int(params.get("timeout", self.timeout)),
+                    proxy=params.get("proxy", self.proxy),
                     full=False,
                 )
                 print(f"  {GREEN}Synced {len(added_macro)} macro symbol(s) (+{res['healed_candles']} candles){RESET}")

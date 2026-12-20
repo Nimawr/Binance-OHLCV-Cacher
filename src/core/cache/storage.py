@@ -12,9 +12,10 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional
 
 from core.config import DEFAULT_CACHE_DIR, ms_to_iso, normalize_interval, normalize_symbol, parse_time_to_ms
+from core.exchanges import exchange_for_market
 
 _JSON_CACHE_MAX_ENTRIES = 32
 _JSON_CACHE_LOCK = threading.Lock()
@@ -436,7 +437,7 @@ def read_cached_meta(
     if manifest:
         mkt = market.strip().lower()
         merged = {
-            "exchange": "cryptocap" if mkt == "macro" else "binance",
+            "exchange": exchange_for_market(mkt),
             "market": mkt,
             "symbol": normalize_symbol(symbol),
             "interval": normalize_interval(interval),
@@ -500,7 +501,7 @@ def read_cached_ohlcv(
             and (end_ms is None or int(c["timestamp"]) <= end_ms)
         ]
         if limit is not None and limit > 0 and len(filtered) > limit:
-            filtered = filtered[-limit:]
+            filtered = filtered[:limit] if start_ms is not None else filtered[-limit:]
         return _result_with_candles(data, filtered)
     return data
 
@@ -559,11 +560,11 @@ def _read_partitioned_ohlcv(
 
     ordered = [merged_by_ts[ts] for ts in sorted(merged_by_ts)]
     if limit is not None and limit > 0 and len(ordered) > limit:
-        ordered = ordered[-limit:]
+        ordered = ordered[:limit] if start_ms is not None else ordered[-limit:]
 
     mkt = market.strip().lower()
     base_meta = dict(last_chunk_meta) if last_chunk_meta else {
-        "exchange": "cryptocap" if mkt == "macro" else "binance",
+        "exchange": exchange_for_market(mkt),
         "market": mkt,
         "endpoint": manifest.get("endpoint", "cache"),
         "symbol": normalize_symbol(symbol),
@@ -656,7 +657,7 @@ def write_historical_chunks(
             filename = f"{key}{ext}"
             out_path = part_dir / filename
             chunk_meta = {
-                "exchange": "cryptocap" if mkt == "macro" else "binance",
+                "exchange": exchange_for_market(mkt),
                 "symbol": norm_sym,
                 "interval": norm_iv,
                 "market": mkt,

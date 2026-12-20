@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from core.config import MACRO_SYMBOLS, _interval_to_ms, ms_to_iso, normalize_interval
+from core.config import _interval_to_ms, ms_to_iso, normalize_interval
 from network.websocket.client import _MiniWebSocket
 
 TV_HOST = "data.tradingview.com"
@@ -37,7 +37,8 @@ def tv_resolution(interval: str) -> Optional[str]:
 
 
 def tv_symbol(symbol: str) -> str:
-    return f"{TV_EXCHANGE}:{symbol.strip().upper()}"
+    sym = symbol.strip().upper()
+    return sym if ":" in sym else f"{TV_EXCHANGE}:{sym}"
 
 
 def _rand_id(prefix: str, n: int = 12) -> str:
@@ -234,8 +235,17 @@ class TvMacroStream:
             raise ConnectionError(f"TradingView critical_error: {p}")
 
 
+def tv_symbol_exists(symbol: str, timeout: int = 10, proxy: Optional[str] = None) -> bool:
+    """Return True if `CRYPTOCAP:<symbol>` resolves to bar data on TradingView."""
+    try:
+        bars = fetch_tv_history(symbol.strip().upper(), "1h", n_bars=1, timeout=timeout, proxy=proxy)
+        return bool(bars)
+    except Exception:
+        return False
+
+
 def macro_symbols_for(cache_dir: str) -> List[str]:
-    """Default macro symbols plus any extra known macro symbols already cached under data/macro/."""
+    """Default macro symbols plus any extra macro symbols already cached under data/macro/."""
     from pathlib import Path
 
     syms = list(DEFAULT_MACRO_SYMBOLS)
@@ -243,6 +253,6 @@ def macro_symbols_for(cache_dir: str) -> List[str]:
     if root.is_dir():
         for entry in sorted(root.iterdir()):
             name = entry.name.upper()
-            if entry.is_dir() and name in MACRO_SYMBOLS and name not in syms:
+            if entry.is_dir() and name not in syms:
                 syms.append(name)
     return syms

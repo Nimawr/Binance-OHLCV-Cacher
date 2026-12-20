@@ -32,10 +32,8 @@ from .storage import (
 )
 from .sync import (
     _get_ohlcv_smart,
-    fetch_bundle_ohlcv,
     fetch_ratio_ohlcv,
     sync_ohlcv_to_cache,
-    sync_ratio_to_cache,
     sync_watchlist,
 )
 
@@ -54,7 +52,6 @@ __all__ = [
     "cleanup_orphaned_cache",
     "detect_candle_gaps",
     "detect_price_anomalies",
-    "fetch_bundle_ohlcv",
     "fetch_ratio_ohlcv",
     "format_bytes",
     "get_cache_stats",
@@ -74,6 +71,5 @@ __all__ = [
     "read_cached_ratio_ohlcv",
     "repair_watchlist_gaps",
     "sync_ohlcv_to_cache",
-    "sync_ratio_to_cache",
     "sync_watchlist",
 ]

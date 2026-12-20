@@ -5,10 +5,23 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.cache.storage import _result_with_candles
-from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol, parse_time_to_ms
+from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+from core.exchanges import supports_ratio
 from core.formatters import compact_ohlcv_payload
 from ._common import (
-    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_intervals, resolve_closed_only, resolve_market,
+    CLOSED_ONLY_PROPERTY,
+    END_TIME_PROPERTY,
+    EXCHANGE_PROPERTY,
+    MARKET_PROPERTY,
+    START_TIME_PROPERTY,
+    candle_quality,
+    candle_window,
+    filter_candles_by_time,
+    load_state,
+    parse_time_range,
+    read_analysis_intervals,
+    resolve_closed_only,
+    resolve_exchange_market,
 )
 
 DEFAULT_LIMIT = 100
@@ -54,19 +67,10 @@ TOOL_SPEC: Dict[str, Any] = {
                 },
                 "minItems": 1,
             },
-            "market": {
-                "type": "string",
-                "enum": ["futures", "spot"],
-                "description": "Binance market type. Defaults to saved state market.",
-            },
-            "start_time": {
-                "type": ["string", "integer"],
-                "description": "Inclusive earliest candle opening time. Use an ISO-8601 date or datetime, or Unix seconds or milliseconds. Dates start at midnight UTC.",
-            },
-            "end_time": {
-                "type": ["string", "integer"],
-                "description": "Inclusive latest candle opening time. Use an ISO-8601 date or datetime, or Unix seconds or milliseconds. A date includes the entire UTC day.",
-            },
+            "exchange": EXCHANGE_PROPERTY,
+            "market": MARKET_PROPERTY,
+            "start_time": START_TIME_PROPERTY,
+            "end_time": END_TIME_PROPERTY,
             "closed_only": CLOSED_ONLY_PROPERTY,
             "btcpair": {
                 "type": "boolean",
@@ -97,21 +101,6 @@ def _parse_timeframes(raw: Any) -> List[Tuple[str, int]]:
     return parsed
 
 
-def _parse_time_bound(args: Dict[str, Any], key: str) -> Optional[int]:
-    value = args.get(key)
-    if value is None:
-        return None
-    if type(value) not in (str, int):
-        raise ValueError(f"'{key}' must be an ISO-8601 string or a Unix timestamp.")
-    text = str(value).strip()
-    timestamp = parse_time_to_ms(text)
-    if timestamp is None:
-        raise ValueError(f"'{key}' cannot be empty.")
-    if key == "end_time" and len(text) == 10 and text[4] == text[7] == "-":
-        timestamp += 86_400_000 - 1
-    return timestamp
-
-
 def _format_entry(
     data: Optional[Dict[str, Any]],
     interval: str,
@@ -128,18 +117,15 @@ def _format_entry(
     start_ms, end_ms = time_range
     bounded = start_ms is not None or end_ms is not None
     if bounded:
-        in_range = []
-        for candle in data["candles"]:
-            ts = int(candle.get("timestamp", candle.get("open_time")))
-            if (start_ms is None or ts >= start_ms) and (end_ms is None or ts <= end_ms):
-                in_range.append(candle)
+        in_range = filter_candles_by_time(data["candles"], start_ms, end_ms)
         data = {**data, "candles": in_range}
 
-    candles = candle_window(data, len(data["candles"]), closed_only)
+    from_start = start_ms is not None
+    candles = candle_window(data, len(data["candles"]), closed_only, from_start=from_start)
     matched_count = len(candles)
     truncated = matched_count > limit
     if truncated:
-        candles = candles[-limit:]
+        candles = candles[:limit] if from_start else candles[-limit:]
     selection = {"limit": limit, "matched_count": matched_count, "truncated": truncated}
     quality = candle_quality(data, candles, interval)
     empty_range = bounded and not data["candles"]
@@ -167,15 +153,15 @@ def run(
     if not symbol:
         raise ValueError("'symbol' is required.")
 
-    start_ms = _parse_time_bound(args, "start_time")
-    end_ms = _parse_time_bound(args, "end_time")
-    if start_ms is not None and end_ms is not None and start_ms > end_ms:
-        raise ValueError("'start_time' must be at or before 'end_time'.")
+    start_ms, end_ms = parse_time_range(args)
     time_range = (start_ms, end_ms)
+    start_arg = str(start_ms) if start_ms is not None else None
+    end_arg = str(end_ms) if end_ms is not None else None
 
     state = load_state(cache_dir)
-    market = resolve_market(args, state)
+    exchange, market = resolve_exchange_market(args, state, symbol=symbol)
     norm_sym = normalize_symbol(symbol)
+    ratio_supported = supports_ratio(market)
     btcpair = bool(args.get("btcpair", False))
     closed_only = resolve_closed_only(args)
     tf_requests = _parse_timeframes(args.get("timeframes"))
@@ -184,9 +170,11 @@ def run(
         intervals=[iv for iv, _ in tf_requests],
         market=market,
         cache_dir=cache_dir,
-        btcpair=btcpair,
+        btcpair=btcpair and ratio_supported,
         timeout=timeout,
         proxy=proxy,
+        start_time=start_arg,
+        end_time=end_arg,
     )
     timeframes_out: Dict[str, Any] = {}
     for iv, lim in tf_requests:
@@ -210,8 +198,15 @@ def run(
             closed_only,
             time_range,
         )
-        if norm_sym == "BTCUSDT":
+        if not ratio_supported:
             btc_entry: Dict[str, Any] = {
+                "status": "not_applicable",
+                "matched_count": 0,
+                "truncated": False,
+                "error": f"Ratio vs BTCUSDT is not applicable for {exchange} ({market}).",
+            }
+        elif norm_sym == "BTCUSDT":
+            btc_entry = {
                 "status": "not_applicable",
                 "matched_count": 0,
                 "truncated": False,
@@ -234,6 +229,7 @@ def run(
 
     return {
         "symbol": norm_sym,
+        "exchange": exchange,
         "market": market,
         "btcpair": btcpair,
         "closed_only": closed_only,

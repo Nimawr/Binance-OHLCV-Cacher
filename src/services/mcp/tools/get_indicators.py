@@ -5,9 +5,22 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+from core.exchanges import supports_ratio
 from services.indicators import compute_custom_indicators, parse_indicator_spec
 from ._common import (
-    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_series, read_cached_pair, resolve_closed_only, resolve_market,
+    CLOSED_ONLY_PROPERTY,
+    END_TIME_PROPERTY,
+    EXCHANGE_PROPERTY,
+    MARKET_PROPERTY,
+    START_TIME_PROPERTY,
+    candle_quality,
+    candle_window,
+    load_state,
+    parse_time_range,
+    read_analysis_series,
+    read_cached_pair,
+    resolve_closed_only,
+    resolve_exchange_market,
 )
 
 DEFAULT_HISTORY = 1
@@ -30,11 +43,10 @@ TOOL_SPEC: Dict[str, Any] = {
                 "type": "string",
                 "description": "Candlestick timeframe (e.g. 15m, 1h, 4h, 1d). Defaults to first saved interval or '1h'.",
             },
-            "market": {
-                "type": "string",
-                "enum": ["futures", "spot"],
-                "description": "Binance market type. Defaults to saved state market.",
-            },
+            "exchange": EXCHANGE_PROPERTY,
+            "market": MARKET_PROPERTY,
+            "start_time": START_TIME_PROPERTY,
+            "end_time": END_TIME_PROPERTY,
             "closed_only": CLOSED_ONLY_PROPERTY,
             "btcpair": {
                 "type": "boolean",
@@ -73,10 +85,11 @@ def _compute_entry(
     interval: str,
     limit: int,
     closed_only: bool,
+    from_start: bool = False,
 ) -> Dict[str, Any]:
     if data is None:
         return {"status": "cache_miss", "error": missing_msg}
-    candles = candle_window(data, limit, closed_only)
+    candles = candle_window(data, limit, closed_only, from_start=from_start)
     quality = candle_quality(data, candles, interval)
     if closed_only and not candles:
         return {"status": "no_closed_candles", "candle_count": 0, "data_quality": quality}
@@ -126,9 +139,16 @@ def run(
     parsed_spec = parse_indicator_spec(indicators_spec)
     read_limit = _required_candle_limit(parsed_spec, history)
 
+    start_ms, end_ms = parse_time_range(args)
+    bounded = start_ms is not None or end_ms is not None
+    start_arg = str(start_ms) if start_ms is not None else None
+    end_arg = str(end_ms) if end_ms is not None else None
+    from_start = start_ms is not None
+
     state = load_state(cache_dir)
-    market = resolve_market(args, state)
+    exchange, market = resolve_exchange_market(args, state, symbol=symbol)
     norm_sym = normalize_symbol(symbol)
+    ratio_supported = supports_ratio(market)
     btcpair = bool(args.get("btcpair", False))
     closed_only = resolve_closed_only(args)
     default_iv = state["intervals"][0] if state.get("intervals") else "1h"
@@ -142,7 +162,9 @@ def run(
             cache_dir=cache_dir,
             timeout=timeout,
             proxy=proxy,
-            limit=None if closed_only else read_limit,
+            limit=None if (closed_only or bounded) else read_limit,
+            start_time=start_arg,
+            end_time=end_arg,
         )
         entry = _compute_entry(
             usdt_res,
@@ -152,10 +174,12 @@ def run(
             interval=interval,
             limit=read_limit,
             closed_only=closed_only,
+            from_start=from_start,
         )
         return {
             "symbol": norm_sym,
             "interval": interval,
+            "exchange": exchange,
             "market": market,
             "btcpair": False,
             "closed_only": closed_only,
@@ -167,10 +191,12 @@ def run(
         symbol=norm_sym,
         interval=interval,
         market=market,
-        limit=None if closed_only else read_limit,
+        limit=None if (closed_only or bounded) else read_limit,
         cache_dir=cache_dir,
         timeout=timeout,
         proxy=proxy,
+        start_time=start_arg,
+        end_time=end_arg,
     )
     usdt_entry = _compute_entry(
         pair["coin_usdt"],
@@ -180,9 +206,15 @@ def run(
         interval=interval,
         limit=read_limit,
         closed_only=closed_only,
+        from_start=from_start,
     )
-    if norm_sym == "BTCUSDT":
+    if not ratio_supported:
         btc_entry: Dict[str, Any] = {
+            "status": "not_applicable",
+            "error": f"Ratio vs BTCUSDT is not applicable for {exchange} ({market}).",
+        }
+    elif norm_sym == "BTCUSDT":
+        btc_entry = {
             "status": "not_applicable",
             "error": "Ratio vs BTCUSDT is not applicable for BTCUSDT itself.",
         }
@@ -195,10 +227,12 @@ def run(
             interval=interval,
             limit=read_limit,
             closed_only=closed_only,
+            from_start=from_start,
         )
     return {
         "symbol": norm_sym,
         "interval": interval,
+        "exchange": exchange,
         "market": market,
         "btcpair": True,
         "closed_only": closed_only,

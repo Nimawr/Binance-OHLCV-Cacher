@@ -10,9 +10,12 @@ Summarize latest price, window percentage change, and technical indicators (`RSI
 | :--- | :--- | :--- | :--- | :--- |
 | `symbol` | `string` | Yes | — | Trading pair or base asset (e.g. `BTCUSDT` or `BTC`) |
 | `intervals` | `array` | No | Timeframes with cached candles | Timeframes to summarize. Omit or pass `[]` to discover available timeframes for the requested symbol and market |
-| `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `exchange` | `string` | No | Auto-detected | `"binance"` or `"cryptocap"` (auto-detected from symbol when omitted) |
+| `market` | `string` | No | Saved market / Auto | `"futures"` or `"spot"` for Binance; `"macro"` for CRYPTOCAP |
+| `start_time` | `string` or `integer` | No | Unbounded | Earliest candle opening time, inclusive |
+| `end_time` | `string` or `integer` | No | Unbounded | Latest candle opening time, inclusive |
 | `closed_only` | `boolean` | No | `false` | Use only closed candles from the cached history |
-| `btcpair` | `boolean` | No | `false` | If `true`, include summaries for both `coin_usdt` and `coin_btc` |
+| `btcpair` | `boolean` | No | `false` | If `true`, include summaries for both `coin_usdt` and `coin_btc` (`not_applicable` for `cryptocap`/`macro`) |
 | `indicators` | `array \| object` | No | All defaults | Filter or customize indicators (e.g. `["ema9", "ema21", "macd"]` or `{"ema": [9, 21], "sma": [50], "macd": {"fast": 12, "slow": 26, "signal": 9}}`) |
 
 Each available pair and timeframe reports [data quality](ohlcv_get.md#data-quality) for the window used in the summary and indicator calculations.
@@ -42,6 +45,7 @@ Automatic discovery includes cached timeframes outside the watchlist settings. W
 ```json
 {
   "symbol": "ETHUSDT",
+  "exchange": "binance",
   "market": "futures",
   "btcpair": false,
   "closed_only": true,

@@ -23,8 +23,8 @@ from core.config import (
     normalize_symbol,
 )
 from core.cache.storage import _result_with_candles, clear_json_cache
-from network.rest import _build_meta, _compute_ratio_result
-from .cache_repair import CacheRepairResult, _file_stamp, repair_cached_series
+from network.rest import _compute_ratio_result
+from .cache_repair import CacheRepairResult, repair_cached_series
 from .client import _MiniWebSocket
 
 _CACHE_CHECK_INTERVAL_SEC = 60.0

@@ -8,7 +8,9 @@ List saved watchlist symbols, configured timeframes, cached USDT and `vs_BTCUSDT
 
 | Parameter | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `exchange` | `string` | No | Auto-detected | `"binance"` or `"cryptocap"` |
+| `market` | `string` | No | Saved market / Auto | `"futures"`, `"spot"`, or `"macro"` |
+| `symbol` | `string` | No | Full watchlist | Filter to one saved symbol (e.g. `BTCUSDT`, `BTC.D`) |
 
 ## Example
 

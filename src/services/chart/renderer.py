@@ -1191,13 +1191,3 @@ def render_grid_png(
             cur_y += div
 
     return combined.to_png_bytes()
-
-
-def render_side_by_side_png(
-    left: Dict[str, Any],
-    right: Dict[str, Any],
-    *,
-    divider_width: int = 4,
-) -> bytes:
-    """Render two candlestick charts side by side (e.g. COIN/USDT | COIN/BTC) into one PNG."""
-    return render_grid_png([[left, right]], divider_width=divider_width)

@@ -5,24 +5,92 @@ from __future__ import annotations
 import concurrent.futures
 from itertools import islice
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.cache import (
     _load_interactive_state,
     detect_candle_gaps,
     read_cached_ohlcv,
 )
-from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol, parse_time_to_ms
+from core.exchanges import (
+    VALID_EXCHANGES,
+    VALID_MARKETS,
+    resolve_exchange_and_market,
+    supports_ratio,
+)
 from network.rest import _compute_ratio_result
 from network.websocket.sync_manager import get_active_bg
 from core.cache.storage import _slice_result
 
-VALID_MARKETS = ("futures", "spot")
 CLOSED_ONLY_PROPERTY = {
     "type": "boolean",
     "description": "Use only closed candles. Apply candle limits after filtering.",
     "default": False,
 }
+EXCHANGE_PROPERTY = {
+    "type": "string",
+    "enum": list(VALID_EXCHANGES),
+    "description": "Data exchange/source ('binance' or 'cryptocap'). Auto-detected from symbol when omitted.",
+}
+MARKET_PROPERTY = {
+    "type": "string",
+    "enum": list(VALID_MARKETS),
+    "description": "Market type ('futures', 'spot' for Binance; 'macro' for CRYPTOCAP). Auto-detected when omitted.",
+}
+START_TIME_PROPERTY = {
+    "type": ["string", "integer"],
+    "description": (
+        "Inclusive earliest candle opening time. Use an ISO-8601 date or datetime, "
+        "or Unix seconds or milliseconds. Dates start at midnight UTC."
+    ),
+}
+END_TIME_PROPERTY = {
+    "type": ["string", "integer"],
+    "description": (
+        "Inclusive latest candle opening time. Use an ISO-8601 date or datetime, "
+        "or Unix seconds or milliseconds. A date includes the entire UTC day."
+    ),
+}
+
+
+def parse_time_bound(args: Dict[str, Any], key: str) -> Optional[int]:
+    """Parse 'start_time' or 'end_time' into inclusive UTC milliseconds."""
+    value = args.get(key)
+    if value is None:
+        return None
+    if type(value) not in (str, int):
+        raise ValueError(f"'{key}' must be an ISO-8601 string or a Unix timestamp.")
+    text = str(value).strip()
+    timestamp = parse_time_to_ms(text)
+    if timestamp is None:
+        raise ValueError(f"'{key}' cannot be empty.")
+    if key == "end_time" and len(text) == 10 and text[4] == text[7] == "-":
+        timestamp += 86_400_000 - 1
+    return timestamp
+
+
+def parse_time_range(args: Dict[str, Any]) -> Tuple[Optional[int], Optional[int]]:
+    """Parse and validate (start_ms, end_ms) from tool/API args."""
+    start_ms = parse_time_bound(args, "start_time")
+    end_ms = parse_time_bound(args, "end_time")
+    if start_ms is not None and end_ms is not None and start_ms > end_ms:
+        raise ValueError("'start_time' must be at or before 'end_time'.")
+    return start_ms, end_ms
+
+
+def filter_candles_by_time(
+    candles: List[Dict[str, Any]],
+    start_ms: Optional[int],
+    end_ms: Optional[int],
+) -> List[Dict[str, Any]]:
+    if start_ms is None and end_ms is None:
+        return candles
+    return [
+        c for c in candles
+        if (start_ms is None or int(c.get("timestamp", c.get("open_time"))) >= start_ms)
+        and (end_ms is None or int(c.get("timestamp", c.get("open_time"))) <= end_ms)
+    ]
 
 
 def resolve_closed_only(args: Dict[str, Any]) -> bool:
@@ -32,15 +100,24 @@ def resolve_closed_only(args: Dict[str, Any]) -> bool:
     return closed_only
 
 
-def candle_window(data: Dict[str, Any], limit: int, closed_only: bool) -> List[Dict[str, Any]]:
+def candle_window(
+    data: Dict[str, Any],
+    limit: int,
+    closed_only: bool,
+    from_start: bool = False,
+) -> List[Dict[str, Any]]:
     candles = data["candles"]
     if closed_only:
+        if from_start:
+            return list(islice((c for c in candles if c.get("is_closed") is True), limit))
         # The cache reader supplies the full history in this mode so an open candle
         # cannot take the place of an older closed candle within the requested limit.
         selected = list(islice((c for c in reversed(candles) if c.get("is_closed") is True), limit))
         selected.reverse()
         return selected
-    return candles if len(candles) <= limit else candles[-limit:]
+    if len(candles) <= limit:
+        return candles
+    return candles[:limit] if from_start else candles[-limit:]
 
 
 def candle_quality(data: Dict[str, Any], candles: List[Dict[str, Any]], interval: str) -> Dict[str, Any]:
@@ -68,12 +145,24 @@ def load_state(cache_dir: str = DEFAULT_CACHE_DIR) -> Dict[str, Any]:
     return _load_interactive_state(cache_dir, dummy_args, market_explicit=False)
 
 
-def resolve_market(args: Dict[str, Any], state: Dict[str, Any]) -> str:
-    """Resolve and validate market ('futures' or 'spot') from tool args or saved state."""
-    raw = str(args.get("market") or state.get("market") or "futures").strip().lower()
-    if raw not in VALID_MARKETS:
-        raise ValueError(f"Unsupported market '{raw}'. Must be one of: {', '.join(VALID_MARKETS)}.")
-    return raw
+def resolve_exchange_market(
+    args: Dict[str, Any],
+    state: Dict[str, Any],
+    symbol: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Resolve and validate `(exchange, market)` from tool args, symbol, and saved state."""
+    return resolve_exchange_and_market(
+        symbol,
+        exchange=args.get("exchange"),
+        market=args.get("market"),
+        default_market=str(state.get("market") or "futures"),
+    )
+
+
+def resolve_market(args: Dict[str, Any], state: Dict[str, Any], symbol: Optional[str] = None) -> str:
+    """Resolve and validate market from tool args, symbol, or saved state."""
+    _, market = resolve_exchange_market(args, state, symbol=symbol)
+    return market
 
 
 def read_cached_pair(
@@ -85,10 +174,13 @@ def read_cached_pair(
     cache_dir: str = DEFAULT_CACHE_DIR,
     timeout: Optional[int] = None,
     proxy: Optional[str] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Read both pairs, optionally repairing the Binance source candles first."""
+    """Read both pairs, optionally slicing by custom time range."""
     norm_sym = normalize_symbol(symbol)
     norm_iv = normalize_interval(interval)
+    bounded = start_time is not None or end_time is not None
     usdt_res = read_analysis_series(
         symbol=norm_sym,
         interval=norm_iv,
@@ -97,14 +189,16 @@ def read_cached_pair(
         limit=limit,
         timeout=timeout,
         proxy=proxy,
+        start_time=start_time,
+        end_time=end_time,
     )
-    if norm_sym == "BTCUSDT":
+    if norm_sym == "BTCUSDT" or not supports_ratio(market):
         btc_res: Optional[Dict[str, Any]] = None
     else:
         bg = get_active_bg()
         btc_res = (
             bg.get_live_ratio_candles(market, norm_sym, "BTCUSDT", norm_iv, limit=limit)
-            if bg is not None and bg.running
+            if bg is not None and bg.running and not bounded
             else None
         )
         if btc_res is not None and limit is not None and len(btc_res.get("candles", [])) < limit:
@@ -113,24 +207,34 @@ def read_cached_pair(
             den_res = read_analysis_series(
                 symbol="BTCUSDT", interval=norm_iv, market=market, cache_dir=cache_dir,
                 limit=limit, timeout=timeout, proxy=proxy,
+                start_time=start_time, end_time=end_time,
             )
             if den_res and den_res["candles"]:
                 btc_res = _compute_ratio_result(usdt_res, den_res)
                 if limit is not None and limit > 0 and len(btc_res["candles"]) > limit:
-                    btc_res = _slice_result(btc_res, limit)
+                    if start_time is not None:
+                        btc_res = {**btc_res, "candles": btc_res["candles"][:limit]}
+                    else:
+                        btc_res = _slice_result(btc_res, limit)
     return {"coin_usdt": usdt_res, "coin_btc": btc_res}
 
 
 def read_analysis_series(
     *, symbol: str, interval: str, market: str, cache_dir: str,
     limit: Optional[int] = None, timeout: Optional[int] = None, proxy: Optional[str] = None,
+    start_time: Optional[str] = None, end_time: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    bg = get_active_bg()
-    if bg is not None and bg.running:
-        live = bg.get_live_candles(market, symbol, interval, limit=limit)
-        if live is not None and (limit is None or len(live.get("candles", [])) >= limit):
-            return live
-    return read_cached_ohlcv(symbol, interval, market=market, cache_dir=cache_dir, limit=limit)
+    bounded = start_time is not None or end_time is not None
+    if not bounded:
+        bg = get_active_bg()
+        if bg is not None and bg.running:
+            live = bg.get_live_candles(market, symbol, interval, limit=limit)
+            if live is not None and (limit is None or len(live.get("candles", [])) >= limit):
+                return live
+    return read_cached_ohlcv(
+        symbol, interval, market=market, cache_dir=cache_dir, limit=limit,
+        start_time=start_time, end_time=end_time,
+    )
 
 
 def read_analysis_intervals(
@@ -145,8 +249,10 @@ def read_analysis_intervals(
     timeout: Optional[int] = None,
     proxy: Optional[str] = None,
     max_workers: int = 4,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Read (and repair gapped) series across multiple timeframes concurrently when >1 interval."""
+    """Read series across multiple timeframes concurrently when >1 interval."""
     norm_sym = normalize_symbol(symbol)
     unique_ivs = list(dict.fromkeys(intervals))
 
@@ -161,6 +267,8 @@ def read_analysis_intervals(
                 cache_dir=cache_dir,
                 timeout=timeout,
                 proxy=proxy,
+                start_time=start_time,
+                end_time=end_time,
             )
         if btcpair:
             return {
@@ -172,6 +280,8 @@ def read_analysis_intervals(
                     limit=lim,
                     timeout=timeout,
                     proxy=proxy,
+                    start_time=start_time,
+                    end_time=end_time,
                 ),
                 "coin_btc": None,
             }
@@ -185,6 +295,8 @@ def read_analysis_intervals(
                     limit=lim,
                     timeout=timeout,
                     proxy=proxy,
+                    start_time=start_time,
+                    end_time=end_time,
                 )
             }
         return {}

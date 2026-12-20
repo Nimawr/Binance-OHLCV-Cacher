@@ -13,9 +13,12 @@ By default, the chart renders **pure price action** (no indicators, no volume) o
 | `symbol` | `string` | Yes | — | Trading pair or base asset (e.g. `BTCUSDT`, `ETH`, `SOL`) |
 | `interval` | `string` | No | First saved interval or `"1h"` | Single candlestick timeframe (`15m`, `1h`, `4h`, `1d`, etc.) |
 | `intervals` | `array` | No | *(none)* | List of 2–4 timeframes to render in one multi-timeframe grid image (e.g. `["4h", "1h", "15m"]` or `["4h", "1h", "15m", "5m"]`) |
-| `market` | `string` | No | Saved market | `"futures"` or `"spot"` |
+| `exchange` | `string` | No | Auto-detected | `"binance"` or `"cryptocap"` (auto-detected from symbol when omitted) |
+| `market` | `string` | No | Saved market / Auto | `"futures"` or `"spot"` for Binance; `"macro"` for CRYPTOCAP |
+| `start_time` | `string` or `integer` | No | Unbounded | Earliest candle opening time, inclusive (with `limit`, plots the first `limit` candles from `start_time`) |
+| `end_time` | `string` or `integer` | No | Unbounded | Latest candle opening time, inclusive |
 | `closed_only` | `boolean` | No | `false` | Plot and compute indicators using only closed candles |
-| `limit` | `integer` | No | `100` | Number of recent candles to plot (`10–300`) |
+| `limit` | `integer` | No | `100` | Number of candles to plot (`10–300`) |
 | `usdtpair` | `boolean` | No | `true` | Include the `coin/USDT` chart panel |
 | `btcpair` | `boolean` | No | `false` | Include the `coin/BTC` ratio chart panel (`usdtpair: false, btcpair: true` for BTC only; both `true` for side-by-side) |
 | `indicators` | `array \| object` | No | *(none)* | Optional overlays & sub-panes: list (`["ema20", "rsi14"]`), config object, or per-timeframe map (`{"4h": ["ema50"], "15m": ["ema9", "rsi14"]}`) |

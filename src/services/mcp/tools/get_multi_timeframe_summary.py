@@ -5,9 +5,21 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, _interval_to_ms, normalize_interval, normalize_symbol
+from core.exchanges import supports_ratio
 from services.indicators import compute_custom_indicators, compute_indicators, parse_indicator_spec
 from ._common import (
-    CLOSED_ONLY_PROPERTY, candle_quality, candle_window, load_state, read_analysis_intervals, resolve_closed_only, resolve_market,
+    CLOSED_ONLY_PROPERTY,
+    END_TIME_PROPERTY,
+    EXCHANGE_PROPERTY,
+    MARKET_PROPERTY,
+    START_TIME_PROPERTY,
+    candle_quality,
+    candle_window,
+    load_state,
+    parse_time_range,
+    read_analysis_intervals,
+    resolve_closed_only,
+    resolve_exchange_market,
 )
 
 TOOL_SPEC: Dict[str, Any] = {
@@ -32,11 +44,10 @@ TOOL_SPEC: Dict[str, Any] = {
                     "candles for this symbol and market. Explicitly requested timeframes without data are unavailable."
                 ),
             },
-            "market": {
-                "type": "string",
-                "enum": ["futures", "spot"],
-                "description": "Binance market type. Defaults to saved state market.",
-            },
+            "exchange": EXCHANGE_PROPERTY,
+            "market": MARKET_PROPERTY,
+            "start_time": START_TIME_PROPERTY,
+            "end_time": END_TIME_PROPERTY,
             "closed_only": CLOSED_ONLY_PROPERTY,
             "btcpair": {
                 "type": "boolean",
@@ -113,9 +124,14 @@ def run(
     if indicators_spec is not None:
         parse_indicator_spec(indicators_spec)
 
+    start_ms, end_ms = parse_time_range(args)
+    start_arg = str(start_ms) if start_ms is not None else None
+    end_arg = str(end_ms) if end_ms is not None else None
+
     state = load_state(cache_dir)
-    market = resolve_market(args, state)
+    exchange, market = resolve_exchange_market(args, state, symbol=symbol)
     norm_sym = normalize_symbol(symbol)
+    ratio_supported = supports_ratio(market)
     btcpair = bool(args.get("btcpair", False))
     closed_only = resolve_closed_only(args)
     raw_intervals = args.get("intervals")
@@ -137,9 +153,11 @@ def run(
         intervals=intervals,
         market=market,
         cache_dir=cache_dir,
-        btcpair=btcpair,
+        btcpair=btcpair and ratio_supported,
         timeout=timeout,
         proxy=proxy,
+        start_time=start_arg,
+        end_time=end_arg,
     )
     timeframes: Dict[str, Any] = {}
     for iv in intervals:
@@ -159,8 +177,13 @@ def run(
 
         if automatic and not any(data and data["candles"] for data in pair.values()):
             continue
-        if norm_sym == "BTCUSDT":
+        if not ratio_supported:
             btc_summary: Dict[str, Any] = {
+                "status": "not_applicable",
+                "error": f"Ratio vs BTCUSDT is not applicable for {exchange} ({market}).",
+            }
+        elif norm_sym == "BTCUSDT":
+            btc_summary = {
                 "status": "not_applicable",
                 "error": "Ratio vs BTCUSDT is not applicable for BTCUSDT itself.",
             }
@@ -189,6 +212,7 @@ def run(
 
     return {
         "symbol": norm_sym,
+        "exchange": exchange,
         "market": market,
         "btcpair": btcpair,
         "closed_only": closed_only,
