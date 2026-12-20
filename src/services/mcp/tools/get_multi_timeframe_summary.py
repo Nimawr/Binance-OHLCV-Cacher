@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, _interval_to_ms, normalize_interval, normalize_symbol
+from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, _interval_to_ms, ms_to_iso, normalize_interval, normalize_symbol
 from core.exchanges import supports_ratio
 from services.indicators import compute_custom_indicators, compute_indicators, parse_indicator_spec
 from ._common import (
+    AS_OF_PROPERTY,
     CLOSED_ONLY_PROPERTY,
     END_TIME_PROPERTY,
     EXCHANGE_PROPERTY,
@@ -16,6 +17,7 @@ from ._common import (
     candle_quality,
     candle_window,
     load_state,
+    parse_as_of,
     parse_time_range,
     read_analysis_intervals,
     resolve_closed_only,
@@ -48,6 +50,7 @@ TOOL_SPEC: Dict[str, Any] = {
             "market": MARKET_PROPERTY,
             "start_time": START_TIME_PROPERTY,
             "end_time": END_TIME_PROPERTY,
+            "as_of": AS_OF_PROPERTY,
             "closed_only": CLOSED_ONLY_PROPERTY,
             "btcpair": {
                 "type": "boolean",
@@ -67,16 +70,31 @@ TOOL_SPEC: Dict[str, Any] = {
 }
 
 
+def _required_summary_limit(parsed_spec: Optional[Dict[str, Any]]) -> int:
+    """Compute trailing candle window needed for summary indicators (300..1000)."""
+    if parsed_spec is None:
+        return 300
+    max_period = 0
+    for key in ("ema", "sma", "rsi", "atr"):
+        if parsed_spec[key]:
+            max_period = max(max_period, max(parsed_spec[key]))
+    for mcfg in parsed_spec["macd"]:
+        max_period = max(max_period, mcfg["slow"] + mcfg["signal"])
+    return min(1000, max(300, max_period + 50))
+
+
 def _summarize_candles(
     data: Optional[Dict[str, Any]],
     missing_msg: str,
     interval: str,
     closed_only: bool,
     indicators_spec: Any = None,
+    limit: Optional[int] = None,
 ) -> Dict[str, Any]:
     if not data or not data["candles"]:
-        return {"status": "unavailable", "error": missing_msg}
-    candles = candle_window(data, len(data["candles"]), closed_only)
+        return {"status": "cache_miss", "error": missing_msg}
+    window_limit = limit if (limit is not None and limit > 0) else len(data["candles"])
+    candles = candle_window(data, window_limit, closed_only)
     quality = candle_quality(data, candles, interval)
     if closed_only and not candles:
         return {"status": "no_closed_candles", "candle_count": 0, "data_quality": quality}
@@ -121,10 +139,12 @@ def run(
         raise ValueError("'symbol' is required.")
 
     indicators_spec = args.get("indicators")
-    if indicators_spec is not None:
-        parse_indicator_spec(indicators_spec)
+    parsed_spec = parse_indicator_spec(indicators_spec) if indicators_spec is not None else None
+    summary_limit = _required_summary_limit(parsed_spec)
 
     start_ms, end_ms = parse_time_range(args)
+    as_of_ms = parse_as_of(args)
+    range_mode = start_ms is not None or end_ms is not None
     start_arg = str(start_ms) if start_ms is not None else None
     end_arg = str(end_ms) if end_ms is not None else None
 
@@ -141,23 +161,34 @@ def run(
     if automatic:
         # Keep the watchlist order for configured timeframes, then check the
         # other supported intervals in case they were cached separately.
-        intervals = list(dict.fromkeys([
+        from core.cache import read_cached_meta
+
+        candidates = list(dict.fromkeys([
             *state.get("intervals", []),
             *sorted(VALID_INTERVALS, key=_interval_to_ms, reverse=True),
         ]))
+        intervals = [
+            iv for iv in candidates
+            if (meta := read_cached_meta(norm_sym, iv, market=market, cache_dir=cache_dir))
+            and int(meta.get("count") or 0) > 0
+        ]
     else:
         intervals = [normalize_interval(str(iv)) for iv in raw_intervals]
 
+    read_limit = None if (range_mode or closed_only) else summary_limit
+    window_limit = None if range_mode else summary_limit
     fetched_by_iv = read_analysis_intervals(
         symbol=norm_sym,
         intervals=intervals,
         market=market,
         cache_dir=cache_dir,
         btcpair=btcpair and ratio_supported,
-        timeout=timeout,
+        limits={iv: read_limit for iv in intervals} if read_limit is not None else None,
+        timeout=None if as_of_ms is not None else timeout,
         proxy=proxy,
         start_time=start_arg,
         end_time=end_arg,
+        as_of_ms=as_of_ms,
     )
     timeframes: Dict[str, Any] = {}
     for iv in intervals:
@@ -172,6 +203,7 @@ def run(
                 interval=iv,
                 closed_only=closed_only,
                 indicators_spec=indicators_spec,
+                limit=window_limit,
             )
             continue
 
@@ -194,6 +226,7 @@ def run(
                 interval=iv,
                 closed_only=closed_only,
                 indicators_spec=indicators_spec,
+                limit=window_limit,
             )
         entries = {
             "coin_usdt": _summarize_candles(
@@ -202,15 +235,16 @@ def run(
                 interval=iv,
                 closed_only=closed_only,
                 indicators_spec=indicators_spec,
+                limit=window_limit,
             ),
             "coin_btc": btc_summary,
         }
         timeframes[iv] = (
-            {key: entry for key, entry in entries.items() if entry["status"] != "unavailable"}
+            {key: entry for key, entry in entries.items() if entry["status"] != "cache_miss"}
             if automatic else entries
         )
 
-    return {
+    result = {
         "symbol": norm_sym,
         "exchange": exchange,
         "market": market,
@@ -219,3 +253,6 @@ def run(
         "intervals": list(timeframes) if automatic else intervals,
         "timeframes": timeframes,
     }
+    if as_of_ms is not None:
+        result["as_of"] = ms_to_iso(as_of_ms)
+    return result

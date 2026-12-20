@@ -6,7 +6,7 @@ Check the Local REST API status, uptime, WebSocket sync state, daemon status, an
 
 ## Endpoints
 
-- `GET /` — Returns API metadata and the list of available endpoints.
+- `GET /` — Returns API metadata and the list of available endpoints (including `GET /sse` and `POST /mcp`).
 - `GET /api/health` (alias: `GET /health`) — Returns live service health and uptime.
 
 ## Examples
@@ -22,7 +22,7 @@ curl "http://127.0.0.1:8080/api/health"
 {
   "status": "ok",
   "service": "binance-ohlcv-cacher",
-  "version": "0.4.1",
+  "version": "0.4.3",
   "market": "futures",
   "intervals": ["15m", "1h", "4h", "1d"],
   "watchlist_count": 5,
@@ -37,7 +37,8 @@ curl "http://127.0.0.1:8080/api/health"
     "connected": true
   },
   "local_api": { "running": true, "port": 8080 },
-  "mcp_server": { "running": true, "port": 8081 },
+  "mcp_server": { "running": true, "port": 8080 },
+  "sse": { "running": true, "port": 8080 },
   "started_at_utc": "2026-12-08T02:00:00Z",
   "uptime_sec": 342.15
 }

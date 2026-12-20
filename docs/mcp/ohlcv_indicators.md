@@ -14,6 +14,7 @@ Compute technical indicators (`EMA`, `SMA`, `MACD`, `RSI`, `ATR`, `atr_pct`) fro
 | `market` | `string` | No | Saved market / Auto | `"futures"` or `"spot"` for Binance; `"macro"` for CRYPTOCAP |
 | `start_time` | `string` or `integer` | No | Unbounded | Earliest candle opening time, inclusive |
 | `end_time` | `string` or `integer` | No | Unbounded | Latest candle opening time, inclusive |
+| `as_of` | `string` or `integer` | No | Live | Point-in-time replay cutoff (ISO-8601 date/datetime or Unix s/ms). Cannot be combined with `start_time` or `end_time`; reconstructs unclosed HTF bars from cached `1m` candles and never triggers live fetches |
 | `closed_only` | `boolean` | No | `false` | Use only closed candles, including the indicator input window and returned history |
 | `btcpair` | `boolean` | No | `false` | If `true`, compute indicators for both `coin_usdt` and `coin_btc` (`not_applicable` for `cryptocap`/`macro`) |
 | `indicators` | `array \| object` | No | All defaults | List of names (`["ema9", "ema21", "macd"]`) or object (`{"ema": [9, 21], "sma": [50, 200], "macd": {"fast": 12, "slow": 26, "signal": 9}}`) |

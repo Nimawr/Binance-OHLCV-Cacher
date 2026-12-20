@@ -10,6 +10,8 @@ from typing import Any, Dict, Optional
 from core.cache import _load_interactive_state
 from core.config import DEFAULT_CACHE_DIR, DEFAULT_CACHE_LIMIT, ms_to_iso
 from network.websocket import _BackgroundSyncManager
+from network.websocket.sync_manager import register_tick_listener
+from .stream import DEFAULT_BROADCASTER, StreamBroadcaster
 
 
 class _LocalApiContext:
@@ -31,6 +33,8 @@ class _LocalApiContext:
         self._wl_path = Path(self.cache_dir) / "state.json"
         self._state_mtime: float = -1.0
         self._state = _load_interactive_state(self.cache_dir, args, market_explicit)
+        self.broadcaster: StreamBroadcaster = DEFAULT_BROADCASTER
+        register_tick_listener(self.broadcaster.publish)
         self.bg: Optional[_BackgroundSyncManager] = None
         if with_ws and self._state.get("symbols"):
             self.bg = _BackgroundSyncManager(self.get_params)
@@ -52,9 +56,14 @@ class _LocalApiContext:
             "market": st["market"],
             "intervals": list(st["intervals"]),
             "symbols": symbols,
+            "macro_symbols": list(st.get("macro_symbols") or []),
             "cache_ratio": bool(st.get("cache_ratio", True)) and ("BTCUSDT" in symbols),
             "cache_dir": self.cache_dir,
             "cache_limit": int(st.get("cache_limit", getattr(self.args, "cache_limit", DEFAULT_CACHE_LIMIT))),
+            "api_port": int(st.get("api_port", 8080)),
+            "api_enabled": bool(st.get("api_enabled", False)),
+            "mcp_enabled": bool(st.get("mcp_enabled", False)),
+            "sse_enabled": bool(st.get("sse_enabled", False)),
             "timeout": self.timeout,
             "proxy": st.get("proxy"),
         }

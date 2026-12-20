@@ -12,7 +12,6 @@ from . import (
     get_ohlcv,
     get_watchlist,
     health,
-    manage_watchlist,
 )
 
 ToolHandler = Callable[..., Dict[str, Any]]
@@ -24,7 +23,6 @@ _TOOL_MODULES = (
     get_chart,
     get_multi_timeframe_summary,
     get_watchlist,
-    manage_watchlist,
 )
 
 TOOLS: List[Dict[str, Any]] = [mod.TOOL_SPEC for mod in _TOOL_MODULES]

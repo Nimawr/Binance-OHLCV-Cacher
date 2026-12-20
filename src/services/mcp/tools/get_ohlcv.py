@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.cache.storage import _result_with_candles
-from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+from core.config import DEFAULT_CACHE_DIR, ms_to_iso, normalize_interval, normalize_symbol
 from core.exchanges import supports_ratio
 from core.formatters import compact_ohlcv_payload
 from ._common import (
+    AS_OF_PROPERTY,
     CLOSED_ONLY_PROPERTY,
     END_TIME_PROPERTY,
     EXCHANGE_PROPERTY,
@@ -18,6 +19,7 @@ from ._common import (
     candle_window,
     filter_candles_by_time,
     load_state,
+    parse_as_of,
     parse_time_range,
     read_analysis_intervals,
     resolve_closed_only,
@@ -71,6 +73,7 @@ TOOL_SPEC: Dict[str, Any] = {
             "market": MARKET_PROPERTY,
             "start_time": START_TIME_PROPERTY,
             "end_time": END_TIME_PROPERTY,
+            "as_of": AS_OF_PROPERTY,
             "closed_only": CLOSED_ONLY_PROPERTY,
             "btcpair": {
                 "type": "boolean",
@@ -120,13 +123,13 @@ def _format_entry(
         in_range = filter_candles_by_time(data["candles"], start_ms, end_ms)
         data = {**data, "candles": in_range}
 
-    from_start = start_ms is not None
-    candles = candle_window(data, len(data["candles"]), closed_only, from_start=from_start)
+    candles = candle_window(data, len(data["candles"]), closed_only, from_start=False)
     matched_count = len(candles)
-    truncated = matched_count > limit
+    # In range mode (start_time and/or end_time), return the full range and ignore limit.
+    truncated = (not bounded) and matched_count > limit
     if truncated:
-        candles = candles[:limit] if from_start else candles[-limit:]
-    selection = {"limit": limit, "matched_count": matched_count, "truncated": truncated}
+        candles = candles[-limit:]
+    selection = {"limit": None if bounded else limit, "matched_count": matched_count, "truncated": truncated}
     quality = candle_quality(data, candles, interval)
     empty_range = bounded and not data["candles"]
     if closed_only and not candles and not empty_range:
@@ -154,6 +157,7 @@ def run(
         raise ValueError("'symbol' is required.")
 
     start_ms, end_ms = parse_time_range(args)
+    as_of_ms = parse_as_of(args)
     time_range = (start_ms, end_ms)
     start_arg = str(start_ms) if start_ms is not None else None
     end_arg = str(end_ms) if end_ms is not None else None
@@ -171,10 +175,11 @@ def run(
         market=market,
         cache_dir=cache_dir,
         btcpair=btcpair and ratio_supported,
-        timeout=timeout,
+        timeout=None if as_of_ms is not None else timeout,
         proxy=proxy,
         start_time=start_arg,
         end_time=end_arg,
+        as_of_ms=as_of_ms,
     )
     timeframes_out: Dict[str, Any] = {}
     for iv, lim in tf_requests:
@@ -227,7 +232,7 @@ def run(
             "coin_btc": btc_entry,
         }
 
-    return {
+    result = {
         "symbol": norm_sym,
         "exchange": exchange,
         "market": market,
@@ -235,3 +240,6 @@ def run(
         "closed_only": closed_only,
         "timeframes": timeframes_out,
     }
+    if as_of_ms is not None:
+        result["as_of"] = ms_to_iso(as_of_ms)
+    return result

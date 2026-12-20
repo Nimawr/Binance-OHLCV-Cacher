@@ -15,8 +15,9 @@ By default, the chart renders **pure price action** (no indicators, no volume) o
 | `intervals` | `array` | No | *(none)* | List of 2–4 timeframes to render in one multi-timeframe grid image (e.g. `["4h", "1h", "15m"]` or `["4h", "1h", "15m", "5m"]`) |
 | `exchange` | `string` | No | Auto-detected | `"binance"` or `"cryptocap"` (auto-detected from symbol when omitted) |
 | `market` | `string` | No | Saved market / Auto | `"futures"` or `"spot"` for Binance; `"macro"` for CRYPTOCAP |
-| `start_time` | `string` or `integer` | No | Unbounded | Earliest candle opening time, inclusive (with `limit`, plots the first `limit` candles from `start_time`) |
-| `end_time` | `string` or `integer` | No | Unbounded | Latest candle opening time, inclusive |
+| `start_time` | `string` or `integer` | No | Unbounded | Earliest candle opening time, inclusive (range mode ignores `limit`; cannot be combined with `as_of`) |
+| `end_time` | `string` or `integer` | No | Unbounded | Latest candle opening time, inclusive (range mode ignores `limit`; cannot be combined with `as_of`) |
+| `as_of` | `string` or `integer` | No | Live | Point-in-time replay cutoff (ISO-8601 date/datetime or Unix s/ms). Cannot be combined with `start_time` or `end_time`; returns trailing `limit` candles (default `100`) across all `intervals`, ratios, indicators, and `drawings`, reconstructs unclosed HTF bars from cached `1m` candles, and never triggers live fetches |
 | `closed_only` | `boolean` | No | `false` | Plot and compute indicators using only closed candles |
 | `limit` | `integer` | No | `100` | Number of candles to plot (`10–300`) |
 | `usdtpair` | `boolean` | No | `true` | Include the `coin/USDT` chart panel |

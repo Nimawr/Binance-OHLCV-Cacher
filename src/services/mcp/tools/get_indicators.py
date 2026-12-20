@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from core.config import DEFAULT_CACHE_DIR, normalize_interval, normalize_symbol
+from core.config import DEFAULT_CACHE_DIR, ms_to_iso, normalize_interval, normalize_symbol
 from core.exchanges import supports_ratio
 from services.indicators import compute_custom_indicators, parse_indicator_spec
 from ._common import (
+    AS_OF_PROPERTY,
     CLOSED_ONLY_PROPERTY,
     END_TIME_PROPERTY,
     EXCHANGE_PROPERTY,
@@ -16,6 +17,7 @@ from ._common import (
     candle_quality,
     candle_window,
     load_state,
+    parse_as_of,
     parse_time_range,
     read_analysis_series,
     read_cached_pair,
@@ -47,6 +49,7 @@ TOOL_SPEC: Dict[str, Any] = {
             "market": MARKET_PROPERTY,
             "start_time": START_TIME_PROPERTY,
             "end_time": END_TIME_PROPERTY,
+            "as_of": AS_OF_PROPERTY,
             "closed_only": CLOSED_ONLY_PROPERTY,
             "btcpair": {
                 "type": "boolean",
@@ -140,10 +143,12 @@ def run(
     read_limit = _required_candle_limit(parsed_spec, history)
 
     start_ms, end_ms = parse_time_range(args)
+    as_of_ms = parse_as_of(args)
     bounded = start_ms is not None or end_ms is not None
     start_arg = str(start_ms) if start_ms is not None else None
     end_arg = str(end_ms) if end_ms is not None else None
     from_start = start_ms is not None
+    eff_timeout = None if as_of_ms is not None else timeout
 
     state = load_state(cache_dir)
     exchange, market = resolve_exchange_market(args, state, symbol=symbol)
@@ -160,11 +165,12 @@ def run(
             interval=interval,
             market=market,
             cache_dir=cache_dir,
-            timeout=timeout,
+            timeout=eff_timeout,
             proxy=proxy,
             limit=None if (closed_only or bounded) else read_limit,
             start_time=start_arg,
             end_time=end_arg,
+            as_of_ms=as_of_ms,
         )
         entry = _compute_entry(
             usdt_res,
@@ -176,7 +182,7 @@ def run(
             closed_only=closed_only,
             from_start=from_start,
         )
-        return {
+        result = {
             "symbol": norm_sym,
             "interval": interval,
             "exchange": exchange,
@@ -186,6 +192,9 @@ def run(
             "history": history,
             **entry,
         }
+        if as_of_ms is not None:
+            result["as_of"] = ms_to_iso(as_of_ms)
+        return result
 
     pair = read_cached_pair(
         symbol=norm_sym,
@@ -193,10 +202,11 @@ def run(
         market=market,
         limit=None if (closed_only or bounded) else read_limit,
         cache_dir=cache_dir,
-        timeout=timeout,
+        timeout=eff_timeout,
         proxy=proxy,
         start_time=start_arg,
         end_time=end_arg,
+        as_of_ms=as_of_ms,
     )
     usdt_entry = _compute_entry(
         pair["coin_usdt"],
@@ -229,7 +239,7 @@ def run(
             closed_only=closed_only,
             from_start=from_start,
         )
-    return {
+    result = {
         "symbol": norm_sym,
         "interval": interval,
         "exchange": exchange,
@@ -240,3 +250,6 @@ def run(
         "coin_usdt": usdt_entry,
         "coin_btc": btc_entry,
     }
+    if as_of_ms is not None:
+        result["as_of"] = ms_to_iso(as_of_ms)
+    return result

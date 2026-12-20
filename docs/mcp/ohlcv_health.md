@@ -2,7 +2,7 @@
 
 Check the live health and status of the Binance OHLCV Cacher service, including daemon mode, WebSocket sync state, Local REST API, MCP server, and active market configuration.
 
-- **Endpoint:** `http://127.0.0.1:8081/mcp`
+- **Endpoint:** `http://127.0.0.1:8080/mcp`
 
 ## Parameters
 
@@ -23,7 +23,7 @@ No parameters required (`{}`).
 {
   "status": "ok",
   "service": "binance-ohlcv-cacher",
-  "version": "0.4.1",
+  "version": "0.4.3",
   "market": "futures",
   "intervals": ["15m", "1h", "4h", "1d"],
   "watchlist_count": 5,
@@ -43,7 +43,11 @@ No parameters required (`{}`).
   },
   "mcp_server": {
     "running": true,
-    "port": 8081
+    "port": 8080
+  },
+  "sse": {
+    "running": true,
+    "port": 8080
   }
 }
 ```

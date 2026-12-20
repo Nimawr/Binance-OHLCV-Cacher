@@ -25,7 +25,7 @@ With `symbol`, the response contains at most one entry. Its `cache_details` obje
   "name": "ohlcv_get_watchlist",
   "arguments": {
     "exchange": "binance",
-  "market": "futures",
+    "market": "futures",
     "symbol": "SOL"
   }
 }

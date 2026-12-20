@@ -14,7 +14,8 @@ Read cached OHLCV candlesticks for a symbol and timeframe. Supports full candle 
 | `market` | `string` | No | Saved market / Auto | `"futures"`, `"spot"`, or `"macro"` |
 | `start_time` | `string` or `integer` | No | Unbounded | Inclusive earliest candle opening time (ISO-8601 date/datetime or Unix s/ms) |
 | `end_time` | `string` or `integer` | No | Unbounded | Inclusive latest candle opening time (ISO-8601 date/datetime or Unix s/ms) |
-| `limit` | `integer` | No | All cached (or `100` for `btcpair=1`) | When `start_time` is provided, takes the first `limit` matching candles; otherwise returns the latest `limit` candles |
+| `as_of` | `string` or `integer` | No | Live | Point-in-time replay cutoff (ISO-8601 date/datetime or Unix s/ms). Cannot be combined with `start_time` or `end_time`; defaults `limit` to `100`, reconstructs unclosed HTF bars from cached `1m` candles, and never triggers live fetches |
+| `limit` | `integer` | No | All cached (`100` for `as_of` or `btcpair=1`) | Returns the latest `limit` candles. Ignored in range mode (`start_time` and/or `end_time`) |
 | `closed_only` | `boolean` (`0`/`1`) | No | `0` | If `1`/`true`, return only closed candles |
 | `format` | `string` | No | `"full"` | `"full"` for candle objects; `"compact"` for `[t, o, h, l, c, v]` arrays |
 | `btcpair` | `boolean` (`0`/`1`) | No | `0` | If `1`/`true`, return both `coin_usdt` and `coin_btc` (Binance only) |

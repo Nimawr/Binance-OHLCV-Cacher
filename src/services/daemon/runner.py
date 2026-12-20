@@ -74,8 +74,9 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
             "cache_limit": int(st.get("cache_limit", getattr(args, "cache_limit", DEFAULT_CACHE_LIMIT))),
             "api_port": int(st.get("api_port", 8080)),
             "api_enabled": bool(st.get("api_enabled", False)),
-            "mcp_port": int(st.get("mcp_port", DEFAULT_MCP_PORT)),
+            "mcp_port": int(st.get("api_port", 8080)),
             "mcp_enabled": bool(st.get("mcp_enabled", False)),
+            "sse_enabled": bool(st.get("sse_enabled", False)),
             "ws_enabled": bool(st.get("ws_enabled", True)),
             "macro_sync": bool(st.get("macro_sync", True)),
             "compress_history": bool(st.get("compress_history", True)),
@@ -111,7 +112,6 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
 
     bg = _BackgroundSyncManager(_get_params, on_live_tick=_publish_tick)
     api_mgr = _LocalApiServerManager(_get_params, get_bg=lambda: bg)
-    mcp_mgr = _McpServerManager(_get_params)
     params = _get_params()
     print(
         f"[{ms_to_iso(int(time.time() * 1000))}] Daemon started (PID {os.getpid()}) | "
@@ -121,10 +121,8 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
     )
     if params["ws_enabled"] and params["symbols"]:
         bg.start()
-    if params["api_enabled"]:
+    if params["api_enabled"] or params["mcp_enabled"] or params["sse_enabled"]:
         api_mgr.start(port=params["api_port"])
-    if params["mcp_enabled"]:
-        mcp_mgr.start(port=params["mcp_port"])
 
     status_file = daemon_status_path(cache_dir)
     daemon_started_mono = time.monotonic()
@@ -159,22 +157,21 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
                 bg.stop()
 
             want_api = bool(cur_params.get("api_enabled", False))
+            want_mcp = bool(cur_params.get("mcp_enabled", False))
+            want_sse = bool(cur_params.get("sse_enabled", False))
+            want_server = want_api or want_mcp or want_sse
             want_port = int(cur_params.get("api_port", 8080))
-            if want_api and not api_mgr.running:
+            if want_server and not api_mgr.running:
                 api_mgr.start(port=want_port)
-            elif not want_api and api_mgr.running:
+            elif not want_server and api_mgr.running:
                 api_mgr.stop()
-            elif want_api and api_mgr.running and api_mgr.port != want_port:
+            elif want_server and api_mgr.running and api_mgr.port != want_port:
                 api_mgr.restart(want_port)
 
-            want_mcp = bool(cur_params.get("mcp_enabled", False))
-            want_mcp_port = int(cur_params.get("mcp_port", DEFAULT_MCP_PORT))
-            if want_mcp and not mcp_mgr.running:
-                mcp_mgr.start(port=want_mcp_port)
-            elif not want_mcp and mcp_mgr.running:
-                mcp_mgr.stop()
-            elif want_mcp and mcp_mgr.running and mcp_mgr.port != want_mcp_port:
-                mcp_mgr.restart(want_mcp_port)
+            actual_port = api_mgr.port if api_mgr.running else want_port
+            api_running = api_mgr.running and want_api
+            mcp_running = api_mgr.running and want_mcp
+            sse_running = api_mgr.running and want_sse
 
             snap = bg.status_dict()
             now_mono = time.monotonic()
@@ -186,11 +183,11 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
                 tuple(snap.get("cache_repairs", ())),
                 tuple(sorted((snap.get("cache_repair_errors") or {}).items())),
                 api_mgr.running,
-                api_mgr.port if api_mgr.running else want_port,
+                actual_port,
                 api_mgr.last_error,
-                mcp_mgr.running,
-                mcp_mgr.port if mcp_mgr.running else want_mcp_port,
-                mcp_mgr.last_error,
+                api_running,
+                mcp_running,
+                sse_running,
             )
             ram_bytes = get_current_rss_bytes()
             if status_sig != last_status_sig or (now_mono - last_status_write) >= _STATUS_WRITE_INTERVAL_SEC:
@@ -202,12 +199,15 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
                         "updated_at_ms": int(time.time() * 1000),
                         "ram_bytes": ram_bytes,
                         "ws": snap,
-                        "api_running": api_mgr.running,
-                        "api_port": api_mgr.port if api_mgr.running else want_port,
+                        "server_running": api_mgr.running,
+                        "api_running": api_running,
+                        "api_port": actual_port,
                         "api_error": api_mgr.last_error,
-                        "mcp_running": mcp_mgr.running,
-                        "mcp_port": mcp_mgr.port if mcp_mgr.running else want_mcp_port,
-                        "mcp_error": mcp_mgr.last_error,
+                        "mcp_running": mcp_running,
+                        "mcp_port": actual_port,
+                        "mcp_error": api_mgr.last_error,
+                        "sse_running": sse_running,
+                        "sse_port": actual_port,
                         "live_ticks": bg.live_ticks_snapshot(),
                     },
                 )
@@ -228,7 +228,6 @@ def run_daemon_foreground(args: argparse.Namespace, market_explicit: bool = Fals
             time.sleep(0.4)
     finally:
         print(f"[{ms_to_iso(int(time.time() * 1000))}] Stopping daemon and flushing cache...", flush=True)
-        mcp_mgr.stop()
         api_mgr.stop()
         bg.stop()
         live_socket.close()

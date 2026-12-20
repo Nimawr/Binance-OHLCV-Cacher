@@ -35,6 +35,23 @@ _WS_PONG_TIMEOUT_SEC = 15.0
 _ACTIVE_BG: Optional["_BackgroundSyncManager"] = None
 
 
+_TICK_LISTENERS: List[Any] = []
+
+
+def register_tick_listener(listener: Any) -> None:
+    """Register a thread-safe callback receiving full kline tick dicts (idempotent)."""
+    if listener not in _TICK_LISTENERS:
+        _TICK_LISTENERS.append(listener)
+
+
+def unregister_tick_listener(listener: Any) -> None:
+    """Remove a previously registered kline tick callback."""
+    try:
+        _TICK_LISTENERS.remove(listener)
+    except ValueError:
+        pass
+
+
 def set_active_bg(bg: Optional["_BackgroundSyncManager"]) -> None:
     global _ACTIVE_BG
     _ACTIVE_BG = bg
@@ -382,6 +399,24 @@ class _BackgroundSyncManager:
                 "count": candle_count,
             }
         self._emit_ws_event()
+        if _TICK_LISTENERS:
+            tick_event = {
+                "symbol": sym,
+                "market": market,
+                "interval": iv,
+                "open": candle["open"],
+                "high": candle["high"],
+                "low": candle["low"],
+                "close": candle["close"],
+                "volume": candle["volume"],
+                "is_closed": bool(candle["is_closed"]),
+                "ts": ts,
+            }
+            for listener in list(_TICK_LISTENERS):
+                try:
+                    listener(tick_event)
+                except Exception:
+                    pass
         if self._on_live_tick is not None:
             self._on_live_tick(market, sym, iv, candle["close"], now_ms)
         return bool(candle["is_closed"])
@@ -695,6 +730,24 @@ class _BackgroundSyncManager:
                 "count": len(candles),
             }
         self._emit_ws_event()
+        if _TICK_LISTENERS:
+            tick_event = {
+                "symbol": str(sym).upper(),
+                "market": "macro",
+                "interval": iv,
+                "open": float(last["open"]),
+                "high": float(last["high"]),
+                "low": float(last["low"]),
+                "close": float(last["close"]),
+                "volume": float(last.get("volume", 0.0)),
+                "is_closed": bool(last.get("is_closed", False)),
+                "ts": int(last["timestamp"]),
+            }
+            for listener in list(_TICK_LISTENERS):
+                try:
+                    listener(tick_event)
+                except Exception:
+                    pass
         if self._on_live_tick is not None:
             try:
                 self._on_live_tick("macro", sym, iv, last["close"], now_ms)

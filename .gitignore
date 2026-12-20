@@ -16,7 +16,7 @@ dist/
 # Local runtime cache & saved state
 data/
 tests/
-run.command
+run.sh
 
 # OS & editor artifacts
 .DS_Store

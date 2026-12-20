@@ -7,11 +7,12 @@ import json
 from bisect import bisect_right
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, normalize_interval, normalize_symbol, parse_time_to_ms
+from core.config import DEFAULT_CACHE_DIR, VALID_INTERVALS, ms_to_iso, normalize_interval, normalize_symbol, parse_time_to_ms
 from core.exchanges import supports_ratio
 from services.chart import SUB_PANE_HEIGHT, render_grid_png
 from services.indicators import compute_custom_indicators, parse_indicator_spec
 from ._common import (
+    AS_OF_PROPERTY,
     CLOSED_ONLY_PROPERTY,
     END_TIME_PROPERTY,
     EXCHANGE_PROPERTY,
@@ -20,6 +21,7 @@ from ._common import (
     candle_quality,
     candle_window,
     load_state,
+    parse_as_of,
     parse_time_range,
     read_analysis_intervals,
     resolve_closed_only,
@@ -49,6 +51,7 @@ TOOL_SPEC: Dict[str, Any] = {
             "closed_only": CLOSED_ONLY_PROPERTY,
             "start_time": START_TIME_PROPERTY,
             "end_time": END_TIME_PROPERTY,
+            "as_of": AS_OF_PROPERTY,
             "symbol": {
                 "type": "string",
                 "description": "Trading pair or base asset (e.g. BTCUSDT, ETH, SOL).",
@@ -549,9 +552,11 @@ def run(
         raise ValueError("'symbol' is required.")
 
     start_ms, end_ms = parse_time_range(args)
+    as_of_ms = parse_as_of(args)
+    range_mode = start_ms is not None or end_ms is not None
     start_arg = str(start_ms) if start_ms is not None else None
     end_arg = str(end_ms) if end_ms is not None else None
-    from_start = start_ms is not None
+    from_start = False
 
     state = load_state(cache_dir)
     exchange, market = resolve_exchange_market(args, state, symbol=raw_symbol)
@@ -605,11 +610,12 @@ def run(
         cache_dir=cache_dir,
         btcpair=btcpair and ratio_supported,
         usdtpair=usdtpair,
-        limits={iv: None if closed_only else read_limits[iv] for iv in target_ivs},
-        timeout=timeout,
+        limits={iv: None if (closed_only or range_mode) else read_limits[iv] for iv in target_ivs},
+        timeout=None if as_of_ms is not None else timeout,
         proxy=proxy,
         start_time=start_arg,
         end_time=end_arg,
+        as_of_ms=as_of_ms,
     )
     for iv in target_ivs:
         read_limit = read_limits[iv]
@@ -656,6 +662,8 @@ def run(
         "closed_only": closed_only,
     }
     metadata.update({"intervals": target_ivs} if is_mtf else {"interval": interval})
+    if as_of_ms is not None:
+        metadata["as_of"] = ms_to_iso(as_of_ms)
     if unavailable:
         metadata["unavailable_panels"] = unavailable
     if not available:
@@ -673,13 +681,14 @@ def run(
             panel_width = width
             if not both_pairs and len(available) == 3 and index == 2:
                 panel_width = min(1920, 2 * width + SIDE_BY_SIDE_DIVIDER)
-            plot_slice = data["candles"][:limit] if from_start else data["candles"][-limit:]
+            panel_limit = len(data["candles"]) if range_mode else limit
+            plot_slice = data["candles"][-panel_limit:] if panel_limit > 0 else data["candles"]
             drawings = _parse_drawings(
                 _filter_drawings_for_panel(raw_drawings, interval=iv, pair=pair, both_pairs=both_pairs),
                 plot_slice,
             )
             panel, details, panel_height = _prepare_chart_panel(
-                data, display_symbol=display_symbol, interval=iv, market=market, limit=limit,
+                data, display_symbol=display_symbol, interval=iv, market=market, limit=panel_limit,
                 width=panel_width, height=height, parsed_spec=specs_by_iv.get(iv), show_volume=show_volume,
                 drawings=drawings, right_offset=right_offset, from_start=from_start,
             )

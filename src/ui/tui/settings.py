@@ -77,26 +77,22 @@ class _SettingsMixin:
 
         api_port = int(params.get("api_port", 8080))
         if d_status["running"] and d_live is not None:
+            server_on = bool(d_live.get("server_running", d_live.get("api_running", False) or d_live.get("mcp_running", False)))
             api_is_on = bool(d_live.get("api_running", False))
+            mcp_is_on = bool(d_live.get("mcp_running", False))
+            sse_is_on = bool(d_live.get("sse_running", False))
             shown_port = int(d_live.get("api_port", api_port))
         else:
-            api_is_on = self.api_server.running
-            shown_port = self.api_server.port if api_is_on else api_port
+            server_on = self.api_server.running
+            api_is_on = server_on and bool(params.get("api_enabled", False))
+            mcp_is_on = server_on and bool(params.get("mcp_enabled", False))
+            sse_is_on = server_on and bool(params.get("sse_enabled", False))
+            shown_port = self.api_server.port if server_on else api_port
 
-        api_txt = _C.wrap(f"API:{shown_port}", BRIGHT_GREEN, BOLD) if api_is_on else _C.wrap(f"API:{shown_port}", DIM)
-
-        mcp_port = int(params.get("mcp_port", DEFAULT_MCP_PORT))
-        if d_status["running"] and d_live is not None:
-            mcp_is_on = bool(d_live.get("mcp_running", False))
-            shown_mcp_port = int(d_live.get("mcp_port", mcp_port))
-        else:
-            mcp_is_on = self.mcp_server.running
-            shown_mcp_port = self.mcp_server.port if mcp_is_on else mcp_port
-        mcp_txt = (
-            _C.wrap(f"MCP:{shown_mcp_port}", BRIGHT_GREEN, BOLD)
-            if mcp_is_on
-            else _C.wrap(f"MCP:{shown_mcp_port}", DIM)
-        )
+        api_txt = _C.wrap("API", BRIGHT_GREEN, BOLD) if api_is_on else _C.wrap("API", DIM)
+        mcp_txt = _C.wrap("MCP", BRIGHT_GREEN, BOLD) if mcp_is_on else _C.wrap("MCP", DIM)
+        sse_txt = _C.wrap("SSE", BRIGHT_GREEN, BOLD) if sse_is_on else _C.wrap("SSE", DIM)
+        port_txt = _C.wrap(f"(:{shown_port})", BRIGHT_CYAN) if (api_is_on or mcp_is_on or sse_is_on) else _C.wrap(f"(:{shown_port})", DIM)
 
         daemon_mode = bool(self.state.get("daemon_mode", False))
         if daemon_mode and d_status["running"]:
@@ -116,13 +112,14 @@ class _SettingsMixin:
         proc_line = f"{bar_pfx}{DIM}Process   :{RESET} {DIM}Uptime{RESET} {WHITE}{cli_uptime}{RESET} {DIM}•{RESET} {DIM}RAM:{RESET} {ram_val}"
         if cache_ram_bytes > 0:
             proc_line += f" {DIM}•{RESET} {DIM}Cache:{RESET} {WHITE}{format_bytes(cache_ram_bytes)}{RESET}"
+        proc_line += f" {DIM}•{RESET} {daemon_txt}"
 
         shown_msgs = max(int(st.get("messages", 0)), int(getattr(self, "_daemon_live_msgs", 0) or 0))
         conn_line = (
             f"{bar_pfx}{DIM}Connection:{RESET} {state_txt} {DIM}({ws_uptime}){RESET} {DIM}•{RESET} "
             f"{DIM}Msgs:{RESET} {BRIGHT_CYAN}{shown_msgs}{RESET}"
         )
-        services_line = f"{bar_pfx}{DIM}Services  :{RESET} {api_txt} {DIM}•{RESET} {mcp_txt} {DIM}•{RESET} {daemon_txt}"
+        services_line = f"{bar_pfx}{DIM}Services  :{RESET} {api_txt} {DIM}•{RESET} {mcp_txt} {DIM}•{RESET} {sse_txt} {port_txt}"
         mkt = str(params["market"]).upper()
         tfs = ",".join(params["intervals"])
         coins_cnt = len(params["symbols"])
@@ -307,18 +304,20 @@ class _SettingsMixin:
         api_port = int(self.state.get("api_port", 8080))
         if d_status["running"]:
             api_on = bool((d_live or {}).get("api_running", self.state.get("api_enabled", False)))
+            mcp_on = bool((d_live or {}).get("mcp_running", self.state.get("mcp_enabled", False)))
+            sse_on = bool((d_live or {}).get("sse_running", self.state.get("sse_enabled", False)))
             shown_port = int((d_live or {}).get("api_port", api_port))
         else:
-            api_on = self.api_server.running
-            shown_port = self.api_server.port if api_on else api_port
-
-        mcp_port = int(self.state.get("mcp_port", DEFAULT_MCP_PORT))
-        if d_status["running"]:
-            mcp_on = bool((d_live or {}).get("mcp_running", self.state.get("mcp_enabled", False)))
-            shown_mcp_port = int((d_live or {}).get("mcp_port", mcp_port))
-        else:
-            mcp_on = self.mcp_server.running
-            shown_mcp_port = self.mcp_server.port if mcp_on else mcp_port
+            server_on = self.api_server.running
+            api_on = server_on and bool(self.state.get("api_enabled", False))
+            mcp_on = server_on and bool(self.state.get("mcp_enabled", False))
+            sse_on = server_on and bool(self.state.get("sse_enabled", False))
+            shown_port = self.api_server.port if server_on else api_port
+        any_srv_on = api_on or mcp_on or sse_on
+        srv_summary = " • ".join(
+            f"{lbl}:{'ON' if on else 'OFF'}"
+            for lbl, on in (("API", api_on), ("MCP", mcp_on), ("SSE", sse_on))
+        )
 
         rf_mode, rf_sec = self._ui_refresh_config()
         rf_txt = "WS" if rf_mode == "ws" else ("Manual" if rf_mode == "manual" else f"{rf_sec:g}s")
@@ -332,8 +331,7 @@ class _SettingsMixin:
 
         return [
             ("connection", f"{self._status_dot(ws_on)} Connection {DIM}›{RESET}", "WebSocket stream, auto-start, HTTP proxy"),
-            ("local_api", f"{self._status_dot(api_on)} Local API (:{shown_port}) {DIM}›{RESET}", "Start/stop local REST API server & configure port"),
-            ("mcp_server", f"{self._status_dot(mcp_on)} MCP Server (:{shown_mcp_port}) {DIM}›{RESET}", "Start/stop local MCP HTTP server & configure port"),
+            ("server", f"{self._status_dot(any_srv_on)} Server (:{shown_port}) {DIM}›{RESET}", f"{srv_summary} (shared port)"),
             ("macro_sync", f"{self._status_dot(macro_sync)} CRYPTOCAP Sync", "Stream & repair macro indices from TradingView"),
             ("historical", f"Cache & History ({cache_txt}) {DIM}›{RESET}", f"RAM ({lim_txt}) • Inventory, backfill, prune, BTC pair, gaps"),
             ("general", f"General {DIM}›{RESET}", f"{params['market']} • Timeframes • Refresh ({rf_txt}) • Monitor, Watchlist"),
@@ -489,30 +487,100 @@ class _SettingsMixin:
                     print(f"  {RED}[ERROR] {exc}{RESET}")
                     _pause()
 
-    def _submenu_settings_local_api(self) -> Optional[str]:
-        return self._submenu_service_settings(
-            breadcrumb="Home  ›  Settings  ›  Local API",
-            label="REST API Server",
-            enabled_key="api_enabled",
-            port_key="api_port",
-            default_port=8080,
-            live_running_key="api_running",
-            live_port_key="api_port",
-            mgr=self.api_server,
-        )
+    def _submenu_settings_server(self) -> Optional[str]:
+        """Unified single-port server settings with independent REST API, MCP, and SSE toggles."""
+        breadcrumb = "Home  ›  Settings  ›  Server"
+        last = 0
 
-    def _submenu_settings_mcp(self) -> Optional[str]:
-        return self._submenu_service_settings(
-            breadcrumb="Home  ›  Settings  ›  MCP Server",
-            label="MCP Server",
-            enabled_key="mcp_enabled",
-            port_key="mcp_port",
-            default_port=DEFAULT_MCP_PORT,
-            live_running_key="mcp_running",
-            live_port_key="mcp_port",
-            mgr=self.mcp_server,
-            url_suffix="/mcp",
-        )
+        def build_fn() -> List[Tuple[str, str, str]]:
+            d_status = get_daemon_status(self.cache_dir)
+            d_live = read_daemon_live_status(self.cache_dir) if d_status["running"] else None
+            port = int(self.state.get("api_port", 8080))
+            if d_status["running"] and d_live is not None:
+                shown_port = int(d_live.get("api_port", port))
+                api_on = bool(d_live.get("api_running", False))
+                mcp_on = bool(d_live.get("mcp_running", False))
+                sse_on = bool(d_live.get("sse_running", False))
+            else:
+                srv_on = self.api_server.running
+                shown_port = self.api_server.port if srv_on else port
+                api_on = srv_on and bool(self.state.get("api_enabled", False))
+                mcp_on = srv_on and bool(self.state.get("mcp_enabled", False))
+                sse_on = srv_on and bool(self.state.get("sse_enabled", False))
+            return [
+                ("api", f"{self._status_dot(api_on)} REST API (/api/...)", f"Toggle REST API routes on 127.0.0.1:{shown_port}/api/..."),
+                ("mcp", f"{self._status_dot(mcp_on)} MCP Server (/mcp)", f"Toggle MCP HTTP endpoint on 127.0.0.1:{shown_port}/mcp"),
+                ("sse", f"{self._status_dot(sse_on)} SSE Stream (/sse)", f"Toggle live SSE tick stream on 127.0.0.1:{shown_port}/sse"),
+                ("port", f"Port: {_C.wrap(str(shown_port), BRIGHT_CYAN, BOLD)} {DIM}›{RESET}", "Shared listening port for REST API, MCP, and SSE"),
+                ("back", "Back", "Return to Settings"),
+            ]
+
+        toggle_map = {
+            "api": ("api_enabled", "api_running"),
+            "mcp": ("mcp_enabled", "mcp_running"),
+            "sse": ("sse_enabled", "sse_running"),
+        }
+        while True:
+            items = build_fn()
+            choice = self._select_menu(
+                breadcrumb,
+                build_fn,
+                allow_back=True,
+                initial_index=last,
+                use_ui_refresh=True,
+                section_headers={"api": "Services (Shared Port)"},
+                separator_after_keys=["port"],
+                boxed_sections=False,
+                subtitle="Configure one shared port and toggle REST API, MCP, and SSE independently",
+            )
+            if choice == "__EXIT__":
+                return "__EXIT__"
+            if choice is None or choice == "back":
+                return None
+            last = next((i for i, it in enumerate(items) if it[0] == choice), 0)
+
+            if choice in toggle_map:
+                en_key, _live_key = toggle_map[choice]
+                d_status = get_daemon_status(self.cache_dir)
+                with self._state_lock:
+                    new_en = not bool(self.state.get(en_key, False))
+                    self.state[en_key] = new_en
+                    if not d_status["running"] and new_en:
+                        self.state["ws_enabled"] = bool(self.state.get("auto_start_bg", False))
+                    self._save()
+                if new_en and not d_status["running"]:
+                    self._ensure_daemon_running()
+            elif choice == "port":
+                with self._state_lock:
+                    cur_port = int(self.state.get("api_port", 8080))
+                _clear_screen()
+                self._render_monitor_header(f"{breadcrumb}  ›  Port")
+                print(f"\n  {DIM}Current shared port: {cur_port}{RESET}")
+                try:
+                    raw = input(f"  {BRIGHT_CYAN}New port (1-65535):{RESET} ").strip()
+                    if raw:
+                        new_port = int(raw)
+                        if not (1 <= new_port <= 65535):
+                            raise ValueError("Port must be between 1 and 65535.")
+                        with self._state_lock:
+                            self.state["api_port"] = new_port
+                            self.state["mcp_port"] = new_port
+                            self._save()
+                        d_status = get_daemon_status(self.cache_dir)
+                        if d_status["running"]:
+                            print(f"  {GREEN}Shared port saved ({new_port}); background service will apply it.{RESET}")
+                        elif self.api_server.running:
+                            ok = self.api_server.restart(new_port)
+                            if not ok:
+                                print(f"  {RED}[WARN] Saved port {new_port}, but restart failed: {self.api_server.last_error}{RESET}")
+                            else:
+                                print(f"  {GREEN}Server restarted on 127.0.0.1:{new_port} (/api, /mcp, /sse){RESET}")
+                        else:
+                            print(f"  {GREEN}Shared port set to {new_port}.{RESET}")
+                        _pause()
+                except Exception as exc:
+                    print(f"  {RED}[ERROR] {exc}{RESET}")
+                    _pause()
 
     def _build_general_settings_items(self) -> List[Tuple[str, str, str]]:
         params = self._sync_params()
@@ -1222,10 +1290,8 @@ class _SettingsMixin:
             res: Optional[str] = None
             if choice == "connection":
                 res = self._submenu_settings_connection()
-            elif choice == "local_api":
-                res = self._submenu_settings_local_api()
-            elif choice == "mcp_server":
-                res = self._submenu_settings_mcp()
+            elif choice == "server":
+                res = self._submenu_settings_server()
             elif choice == "macro_sync":
                 with self._state_lock:
                     self.state["macro_sync"] = not bool(self.state.get("macro_sync", True))

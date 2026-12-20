@@ -14,17 +14,18 @@ Summarize latest price, window percentage change, and technical indicators (`RSI
 | `market` | `string` | No | Saved market / Auto | `"futures"` or `"spot"` for Binance; `"macro"` for CRYPTOCAP |
 | `start_time` | `string` or `integer` | No | Unbounded | Earliest candle opening time, inclusive |
 | `end_time` | `string` or `integer` | No | Unbounded | Latest candle opening time, inclusive |
+| `as_of` | `string` or `integer` | No | Live | Point-in-time replay cutoff (ISO-8601 date/datetime or Unix s/ms). Cannot be combined with `start_time` or `end_time`; reconstructs unclosed HTF bars from cached `1m` candles and never triggers live fetches |
 | `closed_only` | `boolean` | No | `false` | Use only closed candles from the cached history |
 | `btcpair` | `boolean` | No | `false` | If `true`, include summaries for both `coin_usdt` and `coin_btc` (`not_applicable` for `cryptocap`/`macro`) |
 | `indicators` | `array \| object` | No | All defaults | Filter or customize indicators (e.g. `["ema9", "ema21", "macd"]` or `{"ema": [9, 21], "sma": [50], "macd": {"fast": 12, "slow": 26, "signal": 9}}`) |
 
 Each available pair and timeframe reports [data quality](ohlcv_get.md#data-quality) for the window used in the summary and indicator calculations.
 
-The summary uses the available cached history for each pair and timeframe. `candle_count` is the number of candles used, and `window_change_pct` measures the change from the first candle's open to the last candle's close.
+The summary uses the trailing cached window (`300` candles by default, up to `1000` for long custom indicator periods; full range when `start_time`/`end_time` is provided). `candle_count` is the number of candles used, and `window_change_pct` measures the change from the first candle's open to the last candle's close.
 
 The server attempts [cache gap repair](ohlcv_get.md#time-range) before building the summary. If a gap remains, `window_change_pct` is `null` and indicators use only the uninterrupted tail. `indicator_candle_count` reports the size of that tail.
 
-Automatic discovery includes cached timeframes outside the watchlist settings. With `btcpair`, it returns the available series at each timeframe. If there are no cached candles, `intervals` is `[]` and `timeframes` is `{}`. An explicit list keeps its request order and returns `status: "unavailable"` for requested series with no candles.
+Automatic discovery includes cached timeframes outside the watchlist settings. With `btcpair`, it returns the available series at each timeframe. If there are no cached candles, `intervals` is `[]` and `timeframes` is `{}`. An explicit list keeps its request order and returns `status: "cache_miss"` for requested series with no candles.
 
 ## Request Example
 

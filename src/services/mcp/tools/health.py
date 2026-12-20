@@ -26,6 +26,7 @@ def run(
     cache_dir: str = DEFAULT_CACHE_DIR,
     timeout: int = 15,
     proxy: Optional[str] = None,
+    caller: str = "mcp",
 ) -> Dict[str, Any]:
     """Execute the health MCP tool."""
     del args, timeout, proxy
@@ -36,9 +37,10 @@ def run(
     live = read_daemon_live_status(cache_dir) if daemon.get("running") else None
 
     ws_info = (live or {}).get("ws") if live else {"running": False, "connected": False}
-    api_running = bool((live or {}).get("api_running", False))
-    api_port = int((live or {}).get("api_port", state.get("api_port", 8080)))
-    mcp_port = int((live or {}).get("mcp_port", state.get("mcp_port", 8081)))
+    api_running = bool((live or {}).get("api_running", False)) or caller == "api"
+    mcp_running = bool((live or {}).get("mcp_running", False)) or caller == "mcp"
+    sse_running = bool((live or {}).get("sse_running", False))
+    shared_port = int((live or {}).get("api_port", state.get("api_port", 8080)))
 
     daemon_enabled = bool(state.get("daemon_mode", False))
     bg_running = bool(daemon.get("running", False))
@@ -57,6 +59,7 @@ def run(
             "started_at_utc": daemon.get("started_at_utc") if daemon_enabled else None,
         },
         "websocket": ws_info,
-        "local_api": {"running": api_running, "port": api_port},
-        "mcp_server": {"running": True, "port": mcp_port},
+        "local_api": {"running": api_running, "port": shared_port},
+        "mcp_server": {"running": mcp_running, "port": shared_port},
+        "sse": {"running": sse_running, "port": shared_port},
     }

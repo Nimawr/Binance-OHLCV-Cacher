@@ -39,6 +39,11 @@ def _collect_watchlist_items(
     include_details: bool = False,
 ) -> List[Dict[str, Any]]:
     ratio_supported = supports_ratio(market)
+    btc_cached_by_iv: Dict[str, bool] = {}
+    if ratio_supported:
+        for iv in intervals:
+            btc_meta = read_cached_meta("BTCUSDT", iv, market=market, cache_dir=cache_dir)
+            btc_cached_by_iv[iv] = bool(btc_meta and int(btc_meta.get("count") or 0) > 0)
     items: List[Dict[str, Any]] = []
     for sym in symbols:
         cached_intervals: List[str] = []
@@ -62,9 +67,7 @@ def _collect_watchlist_items(
                     latest_order = order
                 if include_details:
                     cache_details[iv] = {"candle_count": count, "fetched_at_utc": fetched_at}
-            if ratio_supported and sym != "BTCUSDT" and meta and count > 0:
-                btc_meta = read_cached_meta("BTCUSDT", iv, market=market, cache_dir=cache_dir)
-                if btc_meta and int(btc_meta.get("count") or 0) > 0:
+                if ratio_supported and sym != "BTCUSDT" and btc_cached_by_iv.get(iv):
                     cached_btc_pair_intervals.append(iv)
 
         item: Dict[str, Any] = {
