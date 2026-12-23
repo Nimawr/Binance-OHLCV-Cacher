@@ -35,15 +35,16 @@ DEFAULT_MTF_WIDTH = 960
 DEFAULT_MTF_HEIGHT = 540
 SIDE_BY_SIDE_DIVIDER = 4
 MAX_MTF_INTERVALS = 4
+MAX_MULTI_SYMBOLS = 4
 
 TOOL_SPEC: Dict[str, Any] = {
     "name": "ohlcv_chart",
     "description": (
         "Render a clean dark-mode TradingView-style candlestick chart PNG from local cached OHLCV candles "
-        "and return it as a native MCP image for visual technical analysis. Defaults to pure price action "
-        "on the USDT pair (usdtpair=true, btcpair=false). Set usdtpair=false & btcpair=true for COIN/BTC only, "
-        "or usdtpair=true & btcpair=true for both side by side in one wide image. "
-        "Available panels are rendered and missing panels are reported in unavailable_panels."
+        "and return it as a native MCP image for visual technical analysis. Supports a single 'symbol' "
+        "(with optional 'intervals' MTF grid and/or usdtpair/btcpair side-by-side) or multiple 'symbols' "
+        "(e.g. ['USDT.D', 'TOTAL3', 'BTC.D']) rendered together in one grid image where rows are symbols "
+        "and columns are timeframes. Available panels are rendered and missing panels are reported in unavailable_panels."
     ),
     "inputSchema": {
         "type": "object",
@@ -54,7 +55,16 @@ TOOL_SPEC: Dict[str, Any] = {
             "as_of": AS_OF_PROPERTY,
             "symbol": {
                 "type": "string",
-                "description": "Trading pair or base asset (e.g. BTCUSDT, ETH, SOL).",
+                "description": "Single trading pair, base asset, or macro index (e.g. BTCUSDT, ETH, SOL, USDT.D). Required unless 'symbols' is provided.",
+            },
+            "symbols": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Optional list of 2-4 symbols to render together in a single multi-symbol grid image "
+                    "(e.g. ['USDT.D', 'TOTAL3', 'BTC.D']). Rows correspond to symbols and columns to 'intervals' "
+                    "(or a 2-column grid when using a single 'interval'). Overrides 'symbol'."
+                ),
             },
             "interval": {
                 "type": "string",
@@ -105,7 +115,7 @@ TOOL_SPEC: Dict[str, Any] = {
             "drawings": {
                 "type": "array",
                 "description": (
-                    "Unified list of drawing overlays. Each item has a 'type' (and optional 'interval' and 'pair': 'usdt'|'btc' to target a specific panel): "
+                    "Unified list of drawing overlays. Each item has a 'type' (and optional 'symbol', 'interval', and 'pair': 'usdt'|'btc' to target a specific panel): "
                     "'level' ({type:'level', price, label?, color?, style?:'dashed'|'solid'}), "
                     "'trendline' ({type:'trendline', start, start_price, end, end_price, color?, opacity?, style?, extend?, thickness?, label?}), "
                     "'box' ({type:'box', start, end?, extend_right?, top, bottom, color?, opacity?, border?:'solid'|'dashed'|'none', border_opacity?, label?}), "
@@ -134,7 +144,6 @@ TOOL_SPEC: Dict[str, Any] = {
                 "maximum": 1080,
             },
         },
-        "required": ["symbol"],
     },
 }
 
@@ -339,17 +348,27 @@ def _filter_drawings_for_panel(
     interval: str,
     pair: str,
     both_pairs: bool,
+    symbol: Optional[str] = None,
 ) -> Optional[List[Dict[str, Any]]]:
-    """Filter unified drawings list to items targeting a specific (interval, pair) panel."""
+    """Filter unified drawings list to items targeting a specific (symbol, interval, pair) panel."""
     if raw is None or raw == []:
         return None
     if not isinstance(raw, list):
         raise ValueError("'drawings' must be a list of drawing objects.")
+    norm_target_sym = normalize_symbol(symbol) if symbol else None
     out: List[Dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
             out.append(item)
             continue
+        item_sym = item.get("symbol")
+        if item_sym is not None and norm_target_sym is not None:
+            if isinstance(item_sym, list):
+                allowed_syms = {normalize_symbol(str(x).strip()) for x in item_sym if str(x).strip()}
+                if norm_target_sym not in allowed_syms:
+                    continue
+            elif normalize_symbol(str(item_sym).strip()) != norm_target_sym:
+                continue
         item_iv = item.get("interval")
         if item_iv is not None:
             if isinstance(item_iv, list):
@@ -539,6 +558,203 @@ def _prepare_chart_panel(
     return render_kwargs, panel_meta, actual_height
 
 
+def _run_multi_symbol(
+    raw_symbols: List[str],
+    args: Dict[str, Any],
+    *,
+    state: Dict[str, Any],
+    cache_dir: str,
+    timeout: int,
+    proxy: Optional[str],
+    start_arg: Optional[str],
+    end_arg: Optional[str],
+    as_of_ms: Optional[int],
+    range_mode: bool,
+    from_start: bool,
+) -> Dict[str, Any]:
+    """Render 2-4 symbols in one grid PNG (rows=symbols, cols=intervals when MTF)."""
+    default_iv = state["intervals"][0] if state.get("intervals") else "1h"
+
+    raw_intervals = args.get("intervals")
+    mtf_intervals: List[str] = []
+    if raw_intervals is not None:
+        if not isinstance(raw_intervals, list) or not raw_intervals:
+            raise ValueError("'intervals' must be a non-empty list of timeframes (e.g. ['1h', '15m']).")
+        for raw_iv in raw_intervals:
+            iv = normalize_interval(str(raw_iv).strip())
+            if iv not in mtf_intervals:
+                mtf_intervals.append(iv)
+        if len(mtf_intervals) > MAX_MTF_INTERVALS:
+            raise ValueError(f"'intervals' supports at most {MAX_MTF_INTERVALS} timeframes per grid image.")
+
+    interval = mtf_intervals[0] if len(mtf_intervals) == 1 else normalize_interval(str(args.get("interval") or default_iv).strip())
+    is_mtf = len(mtf_intervals) >= 2
+    target_ivs = mtf_intervals if is_mtf else [interval]
+
+    usdtpair = bool(args.get("usdtpair", True))
+    btcpair = bool(args.get("btcpair", False))
+    if not usdtpair and not btcpair:
+        raise ValueError("At least one of 'usdtpair' or 'btcpair' must be true.")
+    both_pairs = usdtpair and btcpair
+    pairs = ["usdt", "btc"] if both_pairs else ["usdt" if usdtpair else "btc"]
+    show_volume = bool(args.get("volume", False))
+    closed_only = resolve_closed_only(args)
+
+    limit = max(10, min(300, int(args.get("limit", DEFAULT_LIMIT) or DEFAULT_LIMIT)))
+    width = max(640, min(1920, int(args.get("width") or DEFAULT_MTF_WIDTH)))
+    height = max(360, min(1080, int(args.get("height") or DEFAULT_MTF_HEIGHT)))
+
+    specs_by_iv = _parse_indicators_by_interval(args.get("indicators"), target_ivs)
+    raw_offset = args.get("right_offset")
+    right_offset = max(0, min(50, int(raw_offset))) if raw_offset is not None else None
+    raw_drawings = args.get("drawings", args.get("drawtool"))
+
+    unavailable: List[Dict[str, str]] = []
+    # list of (norm_sym, exchange, market, available_by_iv)
+    symbol_entries: List[Tuple[str, str, str, Dict[str, List[Tuple[str, Dict[str, Any], str]]]]] = []
+    read_limits = {iv: _warmup_limit(specs_by_iv.get(iv), limit) for iv in target_ivs}
+
+    for raw_sym in raw_symbols:
+        exchange, market = resolve_exchange_market(args, state, symbol=raw_sym)
+        norm_sym = normalize_symbol(raw_sym)
+        ratio_supported = supports_ratio(market)
+        fetched_by_iv = read_analysis_intervals(
+            symbol=norm_sym,
+            intervals=target_ivs,
+            market=market,
+            cache_dir=cache_dir,
+            btcpair=btcpair and ratio_supported,
+            usdtpair=usdtpair,
+            limits={iv: None if (closed_only or range_mode) else read_limits[iv] for iv in target_ivs},
+            timeout=None if as_of_ms is not None else timeout,
+            proxy=proxy,
+            start_time=start_arg,
+            end_time=end_arg,
+            as_of_ms=as_of_ms,
+        )
+        available_by_iv: Dict[str, List[Tuple[str, Dict[str, Any], str]]] = {}
+        for iv in target_ivs:
+            read_limit = read_limits[iv]
+            series = fetched_by_iv[iv]
+            for pair in pairs:
+                if pair == "btc" and not ratio_supported:
+                    unavailable.append({
+                        "symbol": norm_sym, "interval": iv, "pair": pair, "status": "not_applicable",
+                        "reason": f"A BTC ratio chart is not applicable to {exchange} ({market}).",
+                    })
+                    continue
+                if pair == "btc" and norm_sym == "BTCUSDT":
+                    unavailable.append({
+                        "symbol": norm_sym, "interval": iv, "pair": pair, "status": "not_applicable",
+                        "reason": "A BTC ratio chart is not applicable to BTCUSDT.",
+                    })
+                    continue
+                data = series.get(f"coin_{pair}")
+                display_symbol = norm_sym if pair == "usdt" else f"{norm_sym.removesuffix('USDT')}/BTC"
+                if not data or not data["candles"]:
+                    unavailable.append({
+                        "symbol": norm_sym, "interval": iv, "pair": pair, "status": "cache_miss",
+                        "reason": f"No cached candles for {display_symbol} {iv} ({market}).",
+                    })
+                    continue
+                if closed_only:
+                    candles = candle_window(data, read_limit, closed_only=True, from_start=from_start)
+                    if not candles:
+                        unavailable.append({
+                            "symbol": norm_sym, "interval": iv, "pair": pair, "status": "no_closed_candles",
+                            "reason": f"No closed cached candles for {display_symbol} {iv} ({market}).",
+                        })
+                        continue
+                    data = {**data, "candles": candles}
+                available_by_iv.setdefault(iv, []).append((pair, data, display_symbol))
+        if available_by_iv:
+            symbol_entries.append((norm_sym, exchange, market, available_by_iv))
+
+    norm_symbols = [normalize_symbol(s) for s in raw_symbols]
+    metadata: Dict[str, Any] = {
+        "symbols": norm_symbols,
+        "layout": "multi_symbol_grid",
+        "usdtpair": usdtpair,
+        "btcpair": btcpair,
+        "volume": show_volume,
+        "closed_only": closed_only,
+    }
+    metadata.update({"intervals": target_ivs} if is_mtf else {"interval": interval})
+    if as_of_ms is not None:
+        metadata["as_of"] = ms_to_iso(as_of_ms)
+    if unavailable:
+        metadata["unavailable_panels"] = unavailable
+    if not symbol_entries:
+        return {**metadata, "status": "unavailable"}
+
+    charts_meta: Dict[str, Any] = {}
+    rows: List[List[Dict[str, Any]]] = []
+    row_heights: List[int] = []
+
+    single_iv_mode = not is_mtf
+    for sym_idx, (norm_sym, exchange, market, available_by_iv) in enumerate(symbol_entries):
+        row_panels: List[Dict[str, Any]] = []
+        row_h_candidates: List[int] = []
+        timeframes_meta: Dict[str, Any] = {}
+        for iv, entries in available_by_iv.items():
+            panel_metadata: Dict[str, Any] = {}
+            for pair, data, display_symbol in entries:
+                panel_width = width
+                if single_iv_mode and not both_pairs and len(symbol_entries) == 3 and sym_idx == 2:
+                    panel_width = min(1920, 2 * width + SIDE_BY_SIDE_DIVIDER)
+                panel_limit = len(data["candles"]) if range_mode else limit
+                plot_slice = data["candles"][-panel_limit:] if panel_limit > 0 else data["candles"]
+                drawings = _parse_drawings(
+                    _filter_drawings_for_panel(
+                        raw_drawings, interval=iv, pair=pair, both_pairs=both_pairs, symbol=norm_sym,
+                    ),
+                    plot_slice,
+                )
+                panel, details, panel_height = _prepare_chart_panel(
+                    data, display_symbol=display_symbol, interval=iv, market=market, limit=panel_limit,
+                    width=panel_width, height=height, parsed_spec=specs_by_iv.get(iv), show_volume=show_volume,
+                    drawings=drawings, right_offset=right_offset, from_start=from_start,
+                )
+                panel_metadata[f"coin_{pair}"] = details
+                row_panels.append(panel)
+                row_h_candidates.append(panel_height)
+            timeframes_meta[iv] = panel_metadata if both_pairs else next(iter(panel_metadata.values()))
+
+        charts_meta[norm_sym] = {
+            "exchange": exchange,
+            "market": market,
+            **({"timeframes": timeframes_meta} if is_mtf else timeframes_meta[interval]),
+        }
+
+        if single_iv_mode and not both_pairs and sym_idx % 2 == 1:
+            rows[-1].extend(row_panels)
+            row_heights[-1] = max(row_heights[-1], *row_h_candidates)
+        else:
+            rows.append(row_panels)
+            row_heights.append(max(row_h_candidates))
+
+    total_width = max(
+        sum(panel["width"] for panel in row) + SIDE_BY_SIDE_DIVIDER * (len(row) - 1)
+        for row in rows
+    )
+    total_height = sum(row_heights) + SIDE_BY_SIDE_DIVIDER * (len(rows) - 1)
+    metadata.update({
+        "status": "partial" if unavailable else "ok",
+        "width": total_width,
+        "height": total_height,
+        "mime_type": "image/png",
+        "charts": charts_meta,
+    })
+    png_bytes = render_grid_png(rows, divider_width=SIDE_BY_SIDE_DIVIDER)
+    return {
+        **metadata,
+        "_mcp_content": [
+            {"type": "image", "data": base64.b64encode(png_bytes).decode("ascii"), "mimeType": "image/png"},
+            {"type": "text", "text": json.dumps(metadata, ensure_ascii=False)},
+        ],
+    }
+
+
 def run(
     args: Dict[str, Any],
     *,
@@ -546,11 +762,7 @@ def run(
     timeout: int = 15,
     proxy: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Render a candlestick PNG chart (single, side-by-side USDT|BTC, or multi-timeframe grid)."""
-    raw_symbol = str(args.get("symbol") or "").strip()
-    if not raw_symbol:
-        raise ValueError("'symbol' is required.")
-
+    """Render a candlestick PNG chart (single, side-by-side USDT|BTC, MTF grid, or multi-symbol grid)."""
     start_ms, end_ms = parse_time_range(args)
     as_of_ms = parse_as_of(args)
     range_mode = start_ms is not None or end_ms is not None
@@ -559,6 +771,46 @@ def run(
     from_start = False
 
     state = load_state(cache_dir)
+
+    raw_symbols = args.get("symbols")
+    if raw_symbols is not None:
+        if not isinstance(raw_symbols, list) or not raw_symbols:
+            raise ValueError("'symbols' must be a non-empty list of symbols (e.g. ['USDT.D', 'TOTAL3', 'BTC.D']).")
+        deduped: List[str] = []
+        seen: set[str] = set()
+        for item in raw_symbols:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            ns = normalize_symbol(s)
+            if ns not in seen:
+                seen.add(ns)
+                deduped.append(s)
+        if not deduped:
+            raise ValueError("'symbols' must contain at least one valid symbol.")
+        if len(deduped) > MAX_MULTI_SYMBOLS:
+            raise ValueError(f"'symbols' supports at most {MAX_MULTI_SYMBOLS} symbols per grid image.")
+        if len(deduped) >= 2:
+            return _run_multi_symbol(
+                deduped,
+                args,
+                state=state,
+                cache_dir=cache_dir,
+                timeout=timeout,
+                proxy=proxy,
+                start_arg=start_arg,
+                end_arg=end_arg,
+                as_of_ms=as_of_ms,
+                range_mode=range_mode,
+                from_start=from_start,
+            )
+        raw_symbol = deduped[0]
+    else:
+        raw_symbol = str(args.get("symbol") or "").strip()
+
+    if not raw_symbol:
+        raise ValueError("Either 'symbol' or 'symbols' is required.")
+
     exchange, market = resolve_exchange_market(args, state, symbol=raw_symbol)
     norm_sym = normalize_symbol(raw_symbol)
     ratio_supported = supports_ratio(market)

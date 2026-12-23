@@ -1,6 +1,6 @@
 ---
 name: binance-ohlcv-mcp
-description: Use the Binance OHLCV Cacher MCP server to analyze cached Binance spot or futures data from chart images, OHLCV candles, or indicators, render charts, inspect cache and sync health, or manage the saved watchlist.
+description: Use the Binance OHLCV Cacher MCP server to analyze cached Binance spot and futures data or CRYPTOCAP indices, compare symbols and timeframes in candlestick charts, inspect candles and indicators, check sync health, and read the saved watchlist.
 ---
 
 # Binance OHLCV MCP
@@ -11,8 +11,8 @@ When this skill applies, call the connected `binance-ohlcv` MCP tool as the firs
 
 An MCP error, missing series, stale cache, or unavailable image is a reason to diagnose the MCP or report the limitation. Do not silently switch to web search, Binance's public API, another connector, the project's REST API, direct cache-file reads, shell scripts, or a separate chart renderer. Use another source or renderer only when the user explicitly requests it. Keep the requested market, symbol, timeframe, and date range when diagnosing or retrying.
 
-- **Tool missing or connection failed** — Check whether the client exposes the server configured at `http://127.0.0.1:8081/mcp` or the configured port. **Settings → MCP Server** enables the server in the TUI. Daemon mode keeps it running after the TUI closes. If the connection remains unavailable, report that the request could not be completed through MCP.
-- **Data missing or stale** — Check the requested series with `ohlcv_get` using the requested candle mode. The server attempts to fill gaps within cached history with candles from Binance for the same market, symbol, and timeframe. Report any remaining gaps and the last available candle and its closure status. Use `ohlcv_get_watchlist` for cache discovery and `ohlcv_health` for suspected sync issues. The watchlist's `latest_time_utc` can come from another timeframe or a forming candle. Neither a recent `fetched_at_utc` nor a connected WebSocket establishes candle freshness. Report the cutoff for each requested timeframe and which conclusions need newer data.
+- **Tool missing or connection failed** — Check whether the client exposes the server configured at `http://127.0.0.1:8080/mcp` or the configured port. **Settings → Server → MCP Server** enables the server in the TUI. Daemon mode keeps it running after the TUI closes. If the connection remains unavailable, report that the request could not be completed through MCP.
+- **Data missing or stale** — Check the requested series with `ohlcv_get` using the requested candle mode. For live Binance requests the server may repair gaps in cached history. Replay requests use cached data only. Report any remaining gaps and the last available candle and its closure status. Use `ohlcv_get_watchlist` for cache discovery and `ohlcv_health` for suspected sync issues. The watchlist's `latest_time_utc` can come from another timeframe or a forming candle. Neither a recent `fetched_at_utc` nor a connected WebSocket establishes candle freshness. Report the cutoff for each requested timeframe and which conclusions need newer data.
 - **Preserve the requested timeframe** — Use the MCP candle series for that exact timeframe. Stale data, missing candles, and gaps do not authorize resampling, filling gaps, or stitching candles from a different timeframe into the requested series. For example, if `15m` and `1h` are stale while `5m` is current, report the last cached candle and closure status for `15m` and `1h` separately. Aggregate candles only when the user explicitly requests aggregation, and label the result as derived with its source timeframe.
 
 ## Choose a tool
@@ -20,12 +20,13 @@ An MCP error, missing series, stale cache, or unavailable image is a reason to d
 | Need | Tool | Arguments and behavior |
 | --- | --- | --- |
 | Cached symbols and intervals | `ohlcv_get_watchlist` | Omit `symbol` for the saved watchlist. Include it for `cache_details` by timeframe with candle counts and update times. Read `cached_intervals` and `cached_btc_pair_intervals` for available series. Top-level `intervals` lists configured timeframes. |
-| Latest price and indicators across timeframes | `ohlcv_get_summary` | Pass `symbol` and optionally `intervals`. Omit `intervals` to discover cached timeframes. The summary uses the available cached history for each pair and timeframe. Check `candle_count` for the number of candles used. `window_change_pct` measures change from the first open to the last close after filtering. |
-| Raw candles or a historical range | `ohlcv_get` | Pass `timeframes` as `[{"interval":"1h","limit":100}]` with a limit of 1–1000 per timeframe. Add `start_time` and `end_time` as needed. |
+| Latest price and indicators across timeframes | `ohlcv_get_summary` | Pass `symbol` and optionally `intervals`. Omit `intervals` to discover cached timeframes. Without date bounds the summary uses a trailing window sized for the indicators (300–1000 candles when available). With bounds it uses the matching range. Check `candle_count` for the number of candles used. `window_change_pct` measures change from the first open to the last close after filtering. |
+| Raw candles or a historical range | `ohlcv_get` | Pass `symbol` and `timeframes` as `[{"interval":"1h","limit":100}]` for the latest 1–1000 candles per timeframe. Date bounds override the limit. |
 | Indicator values or crossover history | `ohlcv_indicators` | Pass `symbol`, one `interval` and indicators such as `["ema9","ema21","macd"]` or `{"ema":[9,21]}`. Use `history: 1` for latest values or 2–200 for series aligned with `timestamps`. For a crossover, compare successive values. Describe a crossover involving the forming candle as provisional. |
-| Candlestick image | `ohlcv_chart` | Pass `symbol` and `interval`, or `intervals` with 2–4 timeframes. Use `limit` (10–300), `volume`, or `indicators` where relevant. Use the native `image/png` block and read the structured metadata. |
+| Candlestick image | `ohlcv_chart` | Use `symbol` for one asset or `symbols` for a comparison. Choose `interval` for one timeframe or `intervals` for 2–4. See [chart layouts and annotations](#return-the-chart-image). |
 | Suspected sync or service issue | `ohlcv_health` | Pass `{}`. Inspect WebSocket connection, daemon state, active market, and any `cache_repairs` or `cache_repair_errors`. A healthy service can still have stale or missing candles. |
-| Add or remove saved symbols | `ohlcv_manage_watchlist` | Pass `action` (`add` or `remove`) and a nonempty `symbols` array. Follow the mutation rules below. |
+
+The MCP watchlist is read-only. For additions or removals, direct the user to the TUI watchlist.
 
 Use the tool that answers the request directly. Check the watchlist for discovery or targeted diagnostics. A symbol absent from the saved watchlist may still have cached data, so try the requested read directly.
 
@@ -44,26 +45,35 @@ Distinguish observations from interpretations in the answer. Identify the market
 - Accept a base symbol such as `SOL`, its USDT pair `SOLUSDT`, or a CRYPTOCAP macro index such as `BTC.D`, `USDT.D`, `TOTAL`, `TOTAL2`, `TOTAL3`. Pass `exchange` (`"binance"` or `"cryptocap"`) and/or `market` (`"spot"`, `"futures"`, or `"macro"`) when specified; macro symbols are auto-detected otherwise. Ratio pairs (`btcpair: true`) are `not_applicable` for `cryptocap`/`macro`.
 - Leave `closed_only` unset or false by default for candles, indicators, summaries, and charts. The latest forming candle is part of the analysis when cached. Use `data_quality.latest_candle_closed` to label the latest candle. Set `closed_only: true` when the user asks for completed candles or confirmed signals.
 - Raw rows are `[t,o,h,l,c,v]`, meaning opening timestamp in Unix milliseconds, open, high, low, close, and volume. Read `timeframes[interval].data.candles` for USDT by default. With `btcpair: true`, read `timeframes[interval].coin_usdt.data.candles` and `timeframes[interval].coin_btc.data.candles` for available pairs. Check each entry's status before accessing its data.
-- Range bounds (`start_time`, `end_time`) are inclusive and filter opening times across `ohlcv_get`, `ohlcv_indicators`, `ohlcv_get_summary`, and `ohlcv_chart`. A date-only bound uses UTC, and an end date includes the entire UTC day. For a complete day in another time zone, send the local midnight and `23:59:59.999` with explicit offsets. When `start_time` is provided, `limit` takes the **first** `limit` matching candles starting at or after `start_time`; otherwise it takes the latest matching candles. Check `matched_count`, `truncated`, the expected first and last candle opens, and gaps before claiming full coverage.
+- Date bounds (`start_time`, `end_time`) include both endpoints and filter candle opening times. A date alone uses UTC and an end date includes the entire day. For a local day, send midnight and `23:59:59.999` with explicit offsets. With either bound, `ohlcv_get` returns all matching eligible candles regardless of `limit`. Check `matched_count`, `truncated`, first and last opens, and gaps. For `ohlcv_indicators`, `history` still controls the output length. A start bound selects the calculation window from the beginning of the range. Check the returned timestamps.
+- For point-in-time replay, use `as_of` on candle, summary, indicator, and chart requests. Keep the same cutoff on follow-ups. Never combine it with date bounds. The server can reconstruct a forming higher-timeframe bar from cached one-minute candles. Use `closed_only: true` to exclude forming bars.
 - For the synthetic coin/BTC ratio, pass the coin's USDT symbol with `btcpair: true`. Data tools return both `coin_usdt` and `coin_btc`; select the requested branch. Charts can show just the ratio with `usdtpair: false, btcpair: true`. Check timestamps and quality separately for each pair. The synthetic high and low are derived from the two component candles, and volume comes from the numerator. `BTCUSDT` against itself is `not_applicable`.
 - Prefer `structuredContent` when exposed. Otherwise read the JSON text block. Handle tool errors and inspect status at each requested timeframe and pair. `cache_miss` or `unavailable` means the requested series has no available data. `empty_range` means the range query matched no eligible candles in the cached series. `no_closed_candles` means closed-candle filtering left nothing to analyze. Report partial results when available.
 - `latest_time_utc`, raw candle timestamps, and indicator `timestamps` are opening times. Label them as such. If reporting a closing time, determine the next Binance candle boundary in UTC, then convert it to the user's timezone. Use the returned candle status and timestamps to describe coverage. The server restarts calculations after the most recent gap. `indicator_candle_count` reports the uninterrupted input length. Indicator history can be shorter than requested, and indicators without enough inputs are `null`. A summary with a gap returns `window_change_pct: null`.
 
 ## Return the chart image
 
-Call `ohlcv_chart` for a plain or annotated chart. The default is a USDT candlestick chart without indicators or volume. Set `usdtpair: true, btcpair: true` for both pairs side by side. Use `indicators` such as `["ema20","rsi14"]` or a per-timeframe map such as `{"4h":["ema20"],"1h":["rsi14"]}`. Add `volume: true` when requested.
+For a visual comparison, **call `ohlcv_chart` once for 2–4 distinct symbols** unless separate images are requested. Use `symbols` instead of `symbol`. The list takes precedence and duplicates are removed after normalization. Split larger comparisons into groups of at most four, keeping the same timeframes and cutoff. For exact numerical comparisons, query the appropriate data tool per symbol.
+
+- **Single timeframe** — Set `interval`. With one pair, two symbols sit side by side, three put a wider third panel below the first two, and four form a 2×2 grid.
+- **Multiple timeframes** — Set `intervals` in the desired order. With multiple symbols, each row represents a symbol and each column a timeframe for one pair.
+- **Pairs** — USDT is the default. With both `usdtpair` and `btcpair` enabled, the USDT and BTC panels sit side by side for each timeframe in the symbol's row. For BTC only use `usdtpair: false, btcpair: true`. Skip BTC ratios for macro indices and BTC itself.
+- **Window** — Without date bounds, `limit` selects 10–300 candles per panel (default 100). With either date bound the chart plots the matching range. With `closed_only: true`, the server can still trim the range to its trailing calculation window. Verify coverage before describing a complete range.
+- **Indicators** — Default charts show price only. Use `indicators` such as `["ema20","rsi14"]` or a per-timeframe map such as `{"4h":["ema20"],"1h":["rsi14"]}`. Add `volume: true` when requested.
 
 Omit `width` and `height` by default. The server selects the appropriate dimensions for the chart layout, including partial grids. Pass a size argument only when the user specifies that dimension.
 
-The image supports EMA/SMA overlays and at most one RSI and one MACD pane per panel. Use `ohlcv_indicators` for numerical ATR values. Read `status` and `unavailable_panels` on the chart response. A partial result contains a PNG of the available panels and the interval, pair, and reason for each skipped panel. An unavailable result contains those details without a PNG. Dashed vertical dividers in the chart mark gaps in cached candles.
+The image supports EMA/SMA overlays and at most one RSI and one MACD pane per panel. Use `ohlcv_indicators` for numerical ATR values. Dashed vertical dividers mark gaps in cached candles.
 
-Present the returned MCP content block with `type: "image"` and `mimeType: "image/png"` through the client's image or attachment support. Read the metadata for the chart's symbol, market, intervals, and pair selection. If the client cannot display the image, report that limitation without dumping base64 or inventing a file path. When `start_time` and `end_time` are provided to `ohlcv_chart`, it plots the matching cached range (taking the first `limit` candles when `start_time` is set).
+For `layout: "multi_symbol_grid"`, check `status` before reading `charts`. Use normalized keys from `symbols`. For one timeframe, inspect `charts[symbol]`. For multiple timeframes, inspect `charts[symbol].timeframes[interval]`. With both pairs enabled, read the available `coin_usdt` and `coin_btc` entries at that level.
 
-For annotations, the MCP server expects `drawings` as an array of objects with a `type` such as `level`, `trendline`, `box`, `positionbox`, or `fib`. If the client blocks object arguments, report the annotation limitation. Derive prices and anchors from the selected candles or the user's inputs. Use candle opening timestamps within the plotted window for time-based anchors since the renderer snaps to the nearest displayed candle. Set `interval` and `pair` (`usdt` or `btc`) when a drawing belongs to one panel. Match the annotation data to the chart's market, interval, and pair.
+- `ok` — All requested panels are available.
+- `partial` — Show the available PNG and report each missing symbol, interval, pair, and reason from `unavailable_panels`. Missing panels can shift positions. Match panels by their labels and metadata.
+- `unavailable` — Report the reasons from `unavailable_panels`. There is no image to display.
 
-## Change the watchlist only on request
+Present the returned MCP content block with `type: "image"` and `mimeType: "image/png"` through the client's image or attachment support. Read the metadata for the chart's symbol, market, intervals, and pair selection. If the client cannot display the image, report that limitation without dumping base64 or inventing a file path.
 
-Call `ohlcv_manage_watchlist` for a user-requested add or remove. When adding symbols, pass `validate: true` if you want Binance symbol verification before saving, and report any returned `invalid_symbols`. Remove with `delete_cache: false` by default. Set `delete_cache: true` only when deletion is explicitly authorized, and use the authorized market scope. `market` scopes cache deletion (defaults to `all`) or validation when `validate: true`, and does not scope watchlist membership. Report the returned `changed` list and, for deletion, `deleted_cache_paths`. Adding a symbol updates the saved list. Check for actual cached candles if the user also needs data.
+For annotations, the MCP server expects `drawings` as an array of objects with a `type` such as `level`, `trendline`, `box`, `positionbox`, or `fib`. If the client blocks object arguments, report the annotation limitation. Derive prices and anchors from the selected candles or the user's inputs. Use candle opening timestamps within the plotted window for time-based anchors since the renderer snaps to the nearest displayed candle. In a comparison, set each drawing's `symbol` to a string or list of symbols. Omitting it applies the drawing across symbols. Use `interval` (string or list) and `pair` (`usdt` or `btc`) to narrow the target. With both pairs shown, drawings default to USDT. Verify that the price scale matches every targeted panel.
 
 ## Example tool arguments
 
@@ -76,7 +86,7 @@ Latest completed candles summarized across two timeframes with selected indicato
 Completed 15-minute SOL futures candles for a UTC day, using `ohlcv_get`.
 
 ```json
-{"symbol":"SOL","market":"futures","timeframes":[{"interval":"15m","limit":96}],"start_time":"2026-12-08","end_time":"2026-12-08","closed_only":true}
+{"symbol":"SOL","market":"futures","timeframes":[{"interval":"15m"}],"start_time":"2026-12-08","end_time":"2026-12-08","closed_only":true}
 ```
 
 ETH chart against BTC with volume and an EMA, using `ohlcv_chart`.
@@ -89,4 +99,16 @@ BTC spot chart grid with per-timeframe indicators and a user-specified USDT leve
 
 ```json
 {"symbol":"BTCUSDT","market":"spot","intervals":["4h","1h"],"indicators":{"4h":["ema20"],"1h":["rsi14"]},"drawings":[{"type":"level","interval":"4h","pair":"usdt","price":90000,"label":"User level"}]}
+```
+
+Compare three CRYPTOCAP indices across two timeframes in one `ohlcv_chart` request.
+
+```json
+{"symbols":["USDT.D","TOTAL3","BTC.D"],"intervals":["1h","15m"],"limit":40}
+```
+
+Compare four spot pairs on one timeframe with `ohlcv_chart`. The example user-supplied level applies only to ETH.
+
+```json
+{"symbols":["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"],"market":"spot","interval":"1h","drawings":[{"type":"level","symbol":"ETHUSDT","interval":"1h","pair":"usdt","price":3000,"label":"User level"}]}
 ```

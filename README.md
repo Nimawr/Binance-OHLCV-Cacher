@@ -1,4 +1,4 @@
-![Binance OHLCV Cacher Banner](assets/banner.png)
+![Binance OHLCV Cacher demo](assets/intro.gif)
 
 # Binance OHLCV Cacher (v0.4.3)
 
@@ -53,7 +53,7 @@ Use the [Binance OHLCV MCP skill](skills/binance-ohlcv-mcp/SKILL.md) to teach an
 | [`ohlcv_health`](docs/mcp/ohlcv_health.md) | Service health, daemon, WebSocket, and active market status |
 | [`ohlcv_get`](docs/mcp/ohlcv_get.md) | Cached candles in compact `[t, o, h, l, c, v]` format (+ optional BTC pair) |
 | [`ohlcv_indicators`](docs/mcp/ohlcv_indicators.md) | Compute [indicators](#technical-indicators) with custom periods & `history` |
-| [`ohlcv_chart`](docs/mcp/ohlcv_chart.md) | Render a clean dark-mode candlestick PNG chart as a native MCP image |
+| [`ohlcv_chart`](docs/mcp/ohlcv_chart.md) | Render candlestick charts for up to four symbols and four timeframes in one PNG |
 | [`ohlcv_get_summary`](docs/mcp/ohlcv_get_summary.md) | Multi-timeframe price, % change, and customizable indicators |
 | [`ohlcv_get_watchlist`](docs/mcp/ohlcv_get_watchlist.md) | Watchlist coins, cached timeframes, and latest prices |
 
